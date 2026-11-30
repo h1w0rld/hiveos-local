@@ -1909,16 +1909,21 @@ def write_cluster_cache(cache):
 def collect_stats_payload():
     """Full stats payload shared between /api/stats and the cluster cache."""
     hw = get_gpu_stats()
+    gpus = hw.get("gpus", [])
+    # Real per-GPU list lengths for the overclock form (hive pads short
+    # conf lists to the GPU count - get_overclocks_formatted mirrors that)
+    nv_n = sum(1 for g in gpus if (g.get("brand") or "").lower() == "nvidia")
+    amd_n = sum(1 for g in gpus if (g.get("brand") or "").lower() == "amd")
     total_mh, per_gpu, algo = get_miner_hashrate()
-    for g in hw["gpus"]:
+    for g in gpus:
         g["hashrate"] = round(per_gpu.get(g["index"], 0.0), 2)
     return {
         "system": get_system_stats(),
-        "gpus": hw["gpus"],
+        "gpus": gpus,
         "igpus": hw["igpus"],
         "total_hashrate_mh": round(total_mh, 2),
         "miner_algo": algo,
-        "overclocks": get_overclocks_formatted(),
+        "overclocks": get_overclocks_formatted(nv_n, amd_n),
         "miner_uptime_s": get_miner_uptime_seconds(),
         "shares": get_miner_shares(),
         "extra_fans": get_extra_fans_summary(),
@@ -6310,6 +6315,12 @@ def _oc_flag_on(value):
 
 # Overclock Parameters range check validation
 def validate_overclock_ranges(brand, data):
+    # The apply delay is a rig-wide scalar (RUNNING_DELAY), never a per-GPU
+    # list: the generic list expansion below would validate "10 20" token by
+    # token and the writer would store it verbatim, leaving hive a value it
+    # cannot read
+    if "delay" in data and len(str(data.get("delay") or "").strip().split()) > 1:
+        return False, "OC apply delay must be a single number of seconds."
     # Per-GPU list values (space-separated, e.g. "280 280 100"): validate each
     # token as a scalar of the same field ("0" token = "leave that GPU unchanged")
     list_lens = [len(str(v).split()) for v in data.values()
@@ -6340,8 +6351,11 @@ def validate_overclock_ranges(brand, data):
                         
             if "mem" in data and data["mem"] != "":
                 val = int(data["mem"])
-                if not (-2000 <= val <= 4000):
-                    return False, "NVIDIA memory clock offset must be between -2000 and 4000 MHz."
+                # -3000 is hive's LOWMEM magic ("downlock memory to 810 MHz"):
+                # hive writes it from the cloud and the verification path below
+                # expects 810 for such GPUs, so the panel accepts it too
+                if val != -3000 and not (-2000 <= val <= 4000):
+                    return False, "NVIDIA memory clock offset must be between -2000 and 4000 MHz (-3000 = LOWMEM)."
                     
             if "pl" in data and data["pl"] != "":
                 val = int(data["pl"])
@@ -6365,8 +6379,12 @@ def validate_overclock_ranges(brand, data):
 
             if "delay" in data and str(data["delay"]).strip() not in ("", "0"):
                 val = int(data["delay"])
-                if not (0 <= val <= 3600):
-                    return False, "NVIDIA OC apply delay must be between 0 and 3600 seconds."
+                # hive's nvidia-oc clamps the apply delay to MAX_DELAY=300
+                # (and bumps values under MIN_DELAY=30 up to 30; below
+                # NO_DELAY=10 means "no delay"): accepting more than 300 let
+                # the conf disagree with what hive actually waits
+                if not (0 <= val <= 300):
+                    return False, "NVIDIA OC apply delay must be between 0 and 300 seconds."
 
             for flag in ("led", "p0", "idle", "pill"):
                 # The dashboard's checkboxes arrive as JSON booleans; only free
@@ -7365,23 +7383,46 @@ def get_miner_hashrate():
     return total_mh, per_gpu, algo
 
 # Read configs formatted
-def get_overclocks_formatted():
+def get_overclocks_formatted(nvidia_count=None, amd_count=None):
     nv_data = parse_shell_config(NVIDIA_OC_CONF)
     amd_data = parse_shell_config(AMD_OC_CONF)
-    
+
+    # Hive nvidia-oc semantics: short per-GPU lists are padded with the LAST
+    # token up to the GPU count (a scalar applies to every GPU). Without the
+    # padding the per-GPU OC modal read "no value" for every GPU beyond the
+    # list length and its Save posted "0" there - silently resetting that
+    # GPU's setting (RIG3 class: scalar CLOCK=255, modal on GPU 1 -> offset
+    # wiped to 0). Padded BEFORE the "0"->"" display mapping, so the modal
+    # shows what the driver actually holds for that GPU.
+    def _pad_list(raw, n):
+        vals = str(raw or "").split()
+        if n and n > 0:
+            if vals:
+                vals += [vals[-1]] * (n - len(vals))
+            else:
+                vals = ["0"] * n
+        return vals
+
+    if not nvidia_count or nvidia_count <= 0:
+        nvidia_count = max([len(str(nv_data.get(k, "")).split())
+                            for k in ("CLOCK", "LCLOCK", "MEM", "LMEM", "PLIMIT", "FAN")] + [1])
+    if not amd_count or amd_count <= 0:
+        amd_count = max([len(str(amd_data.get(k, "")).split())
+                         for k in ("CORE", "MEM", "VDD", "VDDCI", "MVDD", "FAN", "PL", "DPM", "REF")] + [1])
+
     return {
         "nvidia": {
             # HiveOS nvidia-oc.conf keys: CLOCK (offset) / LCLOCK (locked),
             # MEM (offset) / LMEM (locked), PLIMIT, FAN
-            "core": nv_data.get("CLOCK", nv_data.get("CORE", "")).split(),
-            "mem": nv_data.get("MEM", "").split(),
-            "pl": nv_data.get("PLIMIT", nv_data.get("PL", "")).split(),
-            "fan": nv_data.get("FAN", "").split(),
+            "core": _pad_list(nv_data.get("CLOCK", nv_data.get("CORE", "")), nvidia_count),
+            "mem": _pad_list(nv_data.get("MEM", ""), nvidia_count),
+            "pl": _pad_list(nv_data.get("PLIMIT", nv_data.get("PL", "")), nvidia_count),
+            "fan": _pad_list(nv_data.get("FAN", ""), nvidia_count),
             # Locked clocks: explicit "0" is stored in the conf (cloud parity —
             # keeps per-GPU positions in the space-separated list); the UI shows
             # unlocked GPUs as blank
-            "lcore": [v if v != "0" else "" for v in nv_data.get("LCLOCK", "").split()],
-            "lmem": [v if v != "0" else "" for v in nv_data.get("LMEM", "").split()],
+            "lcore": [v if v != "0" else "" for v in _pad_list(nv_data.get("LCLOCK", ""), nvidia_count)],
+            "lmem": [v if v != "0" else "" for v in _pad_list(nv_data.get("LMEM", ""), nvidia_count)],
             # Rig-wide HiveOS flags (cloud OC modal parity)
             "delay": nv_data.get("RUNNING_DELAY", ""),
             "led": "1" if nv_data.get("LOGO_BRIGHTNESS", "") == "0" else "0",
@@ -7390,15 +7431,15 @@ def get_overclocks_formatted():
             "pill": "1" if nv_data.get("OHGODAPILL_ENABLED", "") == "1" else "0"
         },
         "amd": {
-            "core": amd_data.get("CORE", "").split(),
-            "mem": amd_data.get("MEM", "").split(),
-            "vdd": amd_data.get("VDD", "").split(),
-            "vddci": amd_data.get("VDDCI", "").split(),
-            "mvdd": amd_data.get("MVDD", "").split(),
-            "fan": amd_data.get("FAN", "").split(),
-            "pl": amd_data.get("PL", "").split(),
-            "dpm": amd_data.get("DPM", "").split(),
-            "ref": amd_data.get("REF", "").split()
+            "core": _pad_list(amd_data.get("CORE", ""), amd_count),
+            "mem": _pad_list(amd_data.get("MEM", ""), amd_count),
+            "vdd": _pad_list(amd_data.get("VDD", ""), amd_count),
+            "vddci": _pad_list(amd_data.get("VDDCI", ""), amd_count),
+            "mvdd": _pad_list(amd_data.get("MVDD", ""), amd_count),
+            "fan": _pad_list(amd_data.get("FAN", ""), amd_count),
+            "pl": _pad_list(amd_data.get("PL", ""), amd_count),
+            "dpm": _pad_list(amd_data.get("DPM", ""), amd_count),
+            "ref": _pad_list(amd_data.get("REF", ""), amd_count)
         }
     }
 
@@ -7577,10 +7618,14 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
     lmem = config.get("LMEM", "").split()
 
     if apply_all:
-        # Target every NVIDIA GPU on this rig (fallback: current conf length)
+        # Target every NVIDIA GPU on this rig (fallback: current conf length).
+        # Fetched once here and reused by the power-limit guard below -
+        # get_gpu_stats() shells out to nvidia-smi, calling it twice doubled
+        # the apply latency on 8-GPU rigs.
+        live_gpus = []
         try:
-            gpus = get_gpu_stats().get("gpus", [])
-            n = sum(1 for g in gpus if g.get("brand") == "NVIDIA")
+            live_gpus = get_gpu_stats().get("gpus", [])
+            n = sum(1 for g in live_gpus if g.get("brand") == "NVIDIA")
         except Exception:
             n = 0
         if n == 0:
@@ -7684,10 +7729,12 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
     # (RIG6/5 ran with PLIMIT=140 on 115 W cards). hive's "no limit" token is 0,
     # so clear/saturate here and tell the user what the card allowed.
     pl_notes = []
-    try:
-        live_gpus = get_gpu_stats().get("gpus", [])
-    except Exception:
-        live_gpus = []
+    if not apply_all:
+        # single-GPU apply: only now is the GPU list needed
+        try:
+            live_gpus = get_gpu_stats().get("gpus", [])
+        except Exception:
+            live_gpus = []
     nv_by_idx = {g.get("index"): g for g in live_gpus if g.get("brand") == "NVIDIA"}
     for i in range(len(plimit)):
         gpu_info = nv_by_idx.get(i)

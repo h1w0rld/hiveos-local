@@ -2436,6 +2436,12 @@ async function submitOverclock(formElement, modalId) {
             payload[key] = parseInt(value);
         } else if (key === 'brand') {
             payload[key] = value;
+        } else if (key === 'delay' && value.trim() === '') {
+            // Blank delay in the per-GPU modal = unchanged: delay is the
+            // rig-wide RUNNING_DELAY, and posting '0' for it would wipe the
+            // value set for the whole rig by the all-GPU form (mirrors the
+            // all-GPU payload, which only sends non-empty delay). Type 0 to
+            // clear it explicitly.
         } else {
             payload[key] = value.trim() === '' ? '0' : value.trim();
         }
