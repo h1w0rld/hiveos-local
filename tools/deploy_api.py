@@ -44,6 +44,9 @@ def call(path, payload=None, timeout=120):
 def main():
     rigs = call("/api/cluster/rigs", timeout=60).get("rigs") or []
     peers = [r for r in rigs if not r.get("is_self") and r.get("online")]
+    offline = [r["name"] for r in rigs if not r.get("is_self") and not r.get("online")]
+    if offline:
+        print("offline peers SKIPPED:", ", ".join(offline), flush=True)
     print("peers:", ", ".join(r["name"] for r in peers), flush=True)
     for rig in peers:
         name, rid = rig["name"], rig["id"]
