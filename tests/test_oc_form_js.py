@@ -124,6 +124,68 @@ process.stdout.write(JSON.stringify(r));
                  "variesAllZero": False, "variesSingle": False}, r
 
 
+def _extract_submit_overclock():
+    src = open(APP_JS, encoding="utf-8").read()
+    i = src.find("async function submitOverclock")
+    j = src.find("function ocUniformValue(")
+    assert i != -1 and j != -1 and i < j, "submitOverclock not found in app.js"
+    return src[i:j]
+
+
+def _submit(payload_form):
+    """Drive the real submitOverclock payload builder in node.
+    payload_form: list of [key, value] FormData entries."""
+    script = _extract_submit_overclock() + """
+const form = {
+  _entries: JSON.parse(process.argv[2]),
+  forEach(fn) { for (const [k, v] of this._entries) fn(v, k); },
+  querySelectorAll() { return []; },
+  querySelector(sel) {
+    return { disabled: false, innerHTML: '', set innerHTML(v) {}, };
+  },
+};
+globalThis.FormData = class { constructor(f) { this._f = f; } forEach(fn) { this._f.forEach(fn); } };
+let captured = null;
+globalThis.apiFetch = async (url, opts) => {
+  captured = JSON.parse(opts.body);
+  return { ok: true, json: async () => ({ success: true, message: 'ok' }) };
+};
+globalThis.csrfToken = 'test';
+globalThis.bootstrap = { Modal: { getInstance: () => ({ hide() {} }) } };
+globalThis.showToast = () => {};
+globalThis.fetchStats = () => {};
+submitOverclock(form, 'ocModal').then(() => process.stdout.write(JSON.stringify(captured)));
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
+        f.write(script)
+        path = f.name
+    try:
+        proc = subprocess.run(["node", path, json.dumps(payload_form)],
+                              capture_output=True, text=True, timeout=60)
+    finally:
+        os.unlink(path)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_per_gpu_modal_blank_delay_is_not_sent():
+    """RIG-wide RUNNING_DELAY must survive a per-GPU modal edit: the modal
+    prefills delay from stats, and a blank field used to post '0' = clear."""
+    payload = _submit([["index", "2"], ["brand", "NVIDIA"], ["core", "100"],
+                       ["delay", ""]])
+    assert "delay" not in payload, payload
+    assert payload["core"] == "100" and payload["index"] == 2, payload
+
+
+def test_per_gpu_modal_typed_delay_is_sent():
+    payload = _submit([["index", "0"], ["brand", "NVIDIA"], ["core", "280"],
+                       ["delay", "30"]])
+    assert payload["delay"] == "30", payload
+    payload = _submit([["index", "0"], ["brand", "NVIDIA"], ["core", "280"],
+                       ["delay", "0"]])
+    assert payload["delay"] == "0", payload   # explicit clear
+
+
 if __name__ == '__main__':
     if not shutil.which("node"):
         print("node not installed - OC form payload tests skipped")
