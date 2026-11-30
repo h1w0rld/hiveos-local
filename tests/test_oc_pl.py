@@ -27,7 +27,7 @@ def _load_env(gpus):
 LAPTOP = [{"index": i, "brand": "NVIDIA", "power_limit": 0.0, "power_min": 1.0,
            "power_max": 115.0, "pl_supported": False, "power_default": 115.0}
           for i in range(8)]
-DESKTOP = [{"index": i, "brand": "NVIDIA", "power_limit": 130.0, "power_min": 100.0,
+DESKTOP = [{"index": i, "brand": "NVIDIA", "power_limit": 130.0, "power_min": 65.0,
             "power_max": 280.0, "pl_supported": True, "power_default": 220.0}
            for i in range(8)]
 
@@ -95,6 +95,50 @@ def test_save_full_per_gpu_pl_list_from_form():
     ok, conf = _apply(SEED, data, DESKTOP)
     assert ok is True
     assert conf.get("PLIMIT") == pl, conf
+
+
+# RIG1 shape: 6x desktop RTX 3070 at 130 W + 2x laptop GPU at 90 W, one fan set
+SEED_RIG1 = ('CLOCK="255 255 255 255 255 255 255 255"\n'
+             'FAN="40 0 0 0 0 0 0 0"\n'
+             'LCLOCK="1650 1650 1650 1650 1650 1650 1650 1650"\n'
+             'MEM="0 0 0 0 0 0 0 0"\n'
+             'LMEM="810 810 810 810 810 810 810 810"\n'
+             'PLIMIT="130 130 130 130 130 130 90 90"\n')
+MIXED = DESKTOP[:6] + LAPTOP[6:]
+# What the fixed all-GPU card sends for a non-uniform rig (blank fields echo the
+# per-GPU lists; see buildAllOcPayload in static/js/app.js)
+DATA_KEEP_VARIED_RIG1 = {"gpu": "all", "brand": "NVIDIA", "core": "255", "lcore": "1650",
+                         "lmem": "810", "pl": "130 130 130 130 130 130 90 90",
+                         "led": "0", "p0": "0", "idle": "1", "pill": "0"}
+
+
+def test_open_modal_apply_on_mixed_rig_keeps_every_power_limit():
+    """RIG1: 130 W on the desktop cards, 90 W on the laptop pair. Applying the
+    all-GPU form without edits must leave the desktop limits untouched (the
+    blank PL field echoes the varied list instead of resetting it). The laptop
+    pair is stored as no-limit because the cards refuse -pl entirely - that is a
+    no-op on the hardware (nvtool: "SET POWER LIMIT ... [Not Supported]")."""
+    ok, conf = _apply(SEED_RIG1, DATA_KEEP_VARIED_RIG1, MIXED)
+    assert ok is True
+    assert conf.get("PLIMIT") == "130 130 130 130 130 130 0 0", conf
+    assert conf.get("LCLOCK") == " ".join(["1650"] * 8), conf
+    assert conf.get("LMEM") == " ".join(["810"] * 8), conf
+    assert conf.get("CLOCK") == " ".join(["255"] * 8), conf
+    assert conf.get("FAN") == "40 0 0 0 0 0 0 0", conf
+
+
+def test_laptop_rig_power_limit_is_stored_as_no_limit():
+    """RIG6: eight laptop GPUs report power.limit [N/A]; the guard stores the
+    "no limit" token instead of a value the card refuses (nvtool: "SET POWER
+    LIMIT: 140.0 W [Not Supported]"), while the per-GPU core locks survive."""
+    data = dict(DATA_KEEP_VARIED_RIG1, core="240", lmem="1000",
+                lcore="1650 1650 1650 1650 1650 1650 1650 1485", pl="140")
+    ok, conf = _apply(SEED, data, LAPTOP)
+    assert ok is True
+    assert conf.get("PLIMIT") == " ".join(["0"] * 8), conf
+    assert conf.get("LCLOCK") == "1650 1650 1650 1650 1650 1650 1650 1485", conf
+    assert conf.get("LMEM") == " ".join(["1000"] * 8), conf
+    assert conf.get("CLOCK") == " ".join(["240"] * 8), conf
 
 
 def test_value_guard_accepts_everything_the_ui_sends():

@@ -2483,21 +2483,74 @@ async function submitOverclock(formElement, modalId) {
 // Prefill the "Set settings for all GPUs" card: a value is shown only when
 // every GPU has the same one (mixed/empty -> left blank = unchanged on apply).
 // Skipped while the user is editing (dirty) so auto-refresh never wipes input.
+// "0" is the hive token for "no value here" (unlocked clock / no limit), so it
+// normalises to blank when comparing GPUs.
+function ocUniformValue(list) {
+    if (!Array.isArray(list) || list.length === 0) return "";
+    const vals = [...new Set(list.map(v => String(v).trim() === "0" ? "" : String(v).trim()))];
+    return vals.length === 1 ? vals[0] : "";
+}
+
+// GPUs hold DIFFERENT values for this field, so the input is shown blank.
+function ocFieldVaries(list) {
+    if (!Array.isArray(list) || list.length < 2) return false;
+    const real = list.map(v => String(v).trim()).filter(v => v && v !== "0");
+    return real.length > 0 && ocUniformValue(list) === "";
+}
+
+// Build the all-GPU payload from the inputs + the per-GPU lists the rig
+// reported. CLEARABLE fields (power limit, locked clocks) send their reset
+// value when left blank, which is only correct when the GPUs agree on one
+// value. RIG6 carries LCLOCK "1650x7 + 1485" and RIG1/RIG2 carry PLIMIT
+// "130x6 + 90x2": those inputs are blank because the values VARY, and the old
+// blank -> reset behaviour wiped the core/mem locks and the power limits of
+// every card on the rig the moment Apply was pressed (cards jumped to stock
+// clocks/limits = the "consumption is wrong" jumps). Blank + varied now means
+// "keep each GPU's own value" - the list is echoed back untouched.
+function buildAllOcPayload(values, baseline, clearable) {
+    const payload = {};
+    for (const [key, raw] of Object.entries(values)) {
+        let v = String(raw == null ? "" : raw).trim();
+        const list = Array.isArray(baseline && baseline[key]) ? baseline[key].map(x => String(x).trim()) : [];
+        if (v === "" && clearable.includes(key) && ocFieldVaries(list)) {
+            const keep = list.join(" ").trim();
+            if (keep) v = keep;
+        }
+        if (v !== "" || clearable.includes(key)) payload[key] = v;
+    }
+    return payload;
+}
+
+let _ocAllBaseline = null;
+
 function prefillAllOc() {
     if (window._ocAllDirty) return;
     const nv = activeOverclocks?.nvidia;
     if (!nv) return;
-    const uniform = (list) => {
-        if (!Array.isArray(list) || list.length === 0) return "";
-        const vals = [...new Set(list.map(v => String(v).trim() === "0" ? "" : String(v).trim()))];
-        return vals.length === 1 ? vals[0] : "";
+    const uniform = ocUniformValue;
+    _ocAllBaseline = {
+        core: nv.core || [], lcore: nv.lcore || [], mem: nv.mem || [],
+        lmem: nv.lmem || [], pl: nv.pl || [], fan: nv.fan || []
     };
-    document.getElementById('nvAllCore').value = uniform(nv.core);
-    document.getElementById('nvAllLcore').value = uniform(nv.lcore);
-    document.getElementById('nvAllMem').value = uniform(nv.mem);
-    document.getElementById('nvAllLmem').value = uniform(nv.lmem);
-    document.getElementById('nvAllPl').value = uniform(nv.pl);
-    document.getElementById('nvAllFan').value = uniform(nv.fan);
+    for (const [id, key] of [['nvAllCore', 'core'], ['nvAllLcore', 'lcore'], ['nvAllMem', 'mem'],
+                             ['nvAllLmem', 'lmem'], ['nvAllPl', 'pl'], ['nvAllFan', 'fan']]) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.value = uniform(nv[key]);
+        const varies = ocFieldVaries(nv[key]);
+        el.dataset.varies = varies ? "1" : "";
+        el.placeholder = varies ? "varies on this rig" : "";
+        el.title = varies ? `GPUs do not share one value (${(nv[key] || []).join(" ")}). Leave blank to keep each GPU's current value; typing a number sets every GPU to it.` : "";
+    }
+    // Laptop GPUs report power.limit as [N/A] and refuse -pl outright, so the
+    // PL field only ever produces "Not Supported" in /var/log/nvidia-oc.log.
+    const gpus = (lastStatsData && lastStatsData.gpus) || [];
+    const plEl = document.getElementById('nvAllPl');
+    if (plEl && gpus.length) {
+        const anyPl = gpus.some(g => g.pl_supported !== false);
+        plEl.title = (plEl.title ? plEl.title + " " : "") +
+            (anyPl ? "" : "Every card on this rig locks its own power limit (laptop GPU): a power limit set here is reported as Not Supported and stored as no-limit.");
+    }
     const delay = String(nv.delay ?? "").trim();
     document.getElementById('nvAllDelay').value = delay === "0" ? "" : delay;
     document.getElementById('nvAllLed').checked = nv.led === "1";
@@ -2518,11 +2571,15 @@ async function submitAllOverclock() {
     // - dropping the empty field made a cleared power limit un-clearable: the
     // conf kept the old number and the form showed it again after Apply (RIG6)
     const CLEARABLE = ['pl', 'lcore', 'lmem'];
-    const payload = { brand: 'NVIDIA', gpu: 'all' };
-    for (const [key, id] of Object.entries(fields)) {
-        const v = document.getElementById(id).value.trim();
-        if (v !== '' || CLEARABLE.includes(key)) payload[key] = v;
+    if (!_ocAllBaseline) {
+        // No per-GPU baseline yet (stats never fetched): a blank CLEARABLE field
+        // would be sent as the reset value and wipe locks/limits we cannot see.
+        showToast("Waiting for the rig's current overclock values, try again in a moment.", false);
+        return;
     }
+    const inputs = {};
+    for (const [key, id] of Object.entries(fields)) inputs[key] = document.getElementById(id).value;
+    const payload = { brand: 'NVIDIA', gpu: 'all', ...buildAllOcPayload(inputs, _ocAllBaseline, CLEARABLE) };
     payload.led = document.getElementById('nvAllLed').checked ? '1' : '0';
     payload.pill = document.getElementById('nvAllPill').checked ? '1' : '0';
     payload.p0 = document.getElementById('nvAllP0').checked ? '1' : '0';
