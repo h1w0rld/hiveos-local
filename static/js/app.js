@@ -2191,9 +2191,12 @@ function renderGpus(gpus) {
         const metaHtml = `<span class="brand-${vendorCls}">${escapeHtml(vendor)}</span>` +
             escapeHtml(metaText.slice(vendor.length));
         
-        // Power: draw / enforced limit / (min–max range)
+        // Power: draw / enforced limit / (min–max range). Laptop cards report
+        // power.limit as [N/A]: show the enforced default and mark the lock
         const pwrDraw = Math.round(gpu.power);
-        const pwrLimit = gpu.power_limit > 0 ? '/' + Math.round(gpu.power_limit) + 'W' : 'W';
+        const plShown = gpu.power_limit > 0 ? gpu.power_limit : (gpu.power_default || 0);
+        const plLocked = gpu.power_limit > 0 ? '' : (gpu.pl_supported === false ? ' 🔒' : '');
+        const pwrLimit = plShown > 0 ? '/' + Math.round(plShown) + 'W' + plLocked : 'W';
         const pwrRange = (gpu.power_min > 0 && gpu.power_max > 0)
             ? `<span class="gpu-mini-sub"> · ${Math.round(gpu.power_min)}–${Math.round(gpu.power_max)}</span>` : '';
         

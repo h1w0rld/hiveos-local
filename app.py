@@ -6733,7 +6733,7 @@ def get_gpu_stats():
     igpus = []  # Integrated graphics (CPU iGPU), shown in separate tab
     
     if HAS_HIVEOS or IS_LINUX:
-        stdout, stderr, code = run_command("nvidia-smi --query-gpu=index,name,temperature.gpu,fan.speed,power.draw,utilization.gpu,clocks.current.graphics,clocks.current.memory,power.limit,pci.bus_id,memory.total,vbios_version,power.min_limit,power.max_limit --format=csv,noheader,nounits")
+        stdout, stderr, code = run_command("nvidia-smi --query-gpu=index,name,temperature.gpu,fan.speed,power.draw,utilization.gpu,clocks.current.graphics,clocks.current.memory,power.limit,pci.bus_id,memory.total,vbios_version,power.min_limit,power.max_limit,power.default_limit --format=csv,noheader,nounits")
         if code == 0 and stdout:
             lines = stdout.strip().split('\n')
             for line in lines:
@@ -6744,6 +6744,13 @@ def get_gpu_stats():
                     vram_mb = safe_int(parts[10]) if len(parts) > 10 else 0
                     vbios_raw = parts[11] if len(parts) > 11 else ""
                     vbios = "" if (not vbios_raw or vbios_raw.upper().startswith("N/A") or vbios_raw.upper().startswith("[N/A")) else vbios_raw
+                    # Laptop GPUs report the current power limit as [N/A] (the
+                    # card refuses `nvidia-smi -pl`), so "no number" is a real
+                    # state and not 0 W: power_limit stays 0 and pl_supported
+                    # carries the fact, power_default is the enforced limit
+                    pl_raw = parts[8]
+                    pl_na = pl_raw.upper().startswith("[N/A") or pl_raw.upper().startswith("N/A") \
+                        or pl_raw.upper().startswith("[NOT SUPPORTED")
                     gpus.append({
                         "id": f"NV_{idx}",
                         "index": idx,
@@ -6752,7 +6759,9 @@ def get_gpu_stats():
                         "temp": safe_int(parts[2]),
                         "fan": safe_int(parts[3]),
                         "power": safe_float(parts[4]),
-                        "power_limit": safe_float(parts[8]),
+                        "power_limit": 0.0 if pl_na else safe_float(parts[8]),
+                        "pl_supported": not pl_na,
+                        "power_default": safe_float(parts[14]) if len(parts) > 14 else 0.0,
                         "utilization": safe_int(parts[5]),
                         "core_clock": safe_int(parts[6]),
                         "mem_clock": safe_int(parts[7]),
@@ -7590,6 +7599,15 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
                     lst[i] = transform(t) if transform else t
                 return
             if raw == "":
+                # A cleared field means "no change" for offsets, but fields with
+                # a clearing transform (PL) must write their reset marker -
+                # skipping the empty value kept the old limit in the conf, so
+                # the form showed the old number again right after "Apply"
+                if transform is None:
+                    return
+                val = transform(raw)
+                for i in range(len(lst)):
+                    lst[i] = val
                 return
             val = transform(raw) if transform else raw
             for i in range(len(lst)):
@@ -7605,7 +7623,12 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
 
     _apply_values("core", clock)
     _apply_values("mem", mem)
-    _apply_values("pl", plimit)
+    # A cleared PL field means "no power limit": hive's nvidia-oc treats the 0
+    # token as `nvtool --setpl 0` (reset to the card's default limit), so an
+    # empty form field has to write 0 - it used to be skipped, which made the
+    # power limit impossible to clear from the UI (RIG6: PLIMIT=140 stayed put
+    # for weeks and the field kept showing 140 after every Apply)
+    _apply_values("pl", plimit, lambda v: "0" if str(v).strip() == "" else v)
     _apply_values("fan", fan)
     # Optional locked clocks (absolute values, HiveOS-style LCLOCK/LMEM);
     # cleared locks are stored as explicit "0" to preserve list positions
@@ -7628,6 +7651,40 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
         config["OHGODAPILL_ENABLED"] = "1" if str(data["pill"]).strip() == "1" else ""
         config["OHGODAPILL_START_TIMEOUT"] = ""
         config["OHGODAPILL_ARGS"] = ""
+
+    # Power-limit hardware guard. Laptop GPUs report power.limit as [N/A] and
+    # refuse `nvidia-smi -pl` outright ("Changing power management limit is not
+    # supported"), and a typed value can also be outside the card's range
+    # (RIG6/5 ran with PLIMIT=140 on 115 W cards). hive's "no limit" token is 0,
+    # so clear/saturate here and tell the user what the card allowed.
+    pl_notes = []
+    try:
+        live_gpus = get_gpu_stats().get("gpus", [])
+    except Exception:
+        live_gpus = []
+    nv_by_idx = {g.get("index"): g for g in live_gpus if g.get("brand") == "NVIDIA"}
+    for i in range(len(plimit)):
+        gpu_info = nv_by_idx.get(i)
+        if gpu_info is None:
+            continue  # padding token for a GPU that does not exist
+        pmax = safe_float(gpu_info.get("power_max"), 0.0)
+        pmin = safe_float(gpu_info.get("power_min"), 0.0)
+        try:
+            want = int(float(plimit[i]))
+        except (TypeError, ValueError):
+            want = 0
+        if not gpu_info.get("pl_supported", True):
+            if want:
+                pl_notes.append(f"GPU {i}: card locks its power limit (laptop GPU), PL not applied")
+            plimit[i] = "0"
+            continue
+        if want > pmax > 0:
+            pl_notes.append(f"GPU {i}: PL {want} W is above this card's max {int(pmax)} W, applied {int(pmax)} W")
+            plimit[i] = str(int(pmax))
+        elif 0 < want < pmin:
+            pl_notes.append(f"GPU {i}: PL {want} W is below this card's min {int(pmin)} W, applied {int(pmin)} W")
+            plimit[i] = str(int(pmin))
+    pl_note_text = "; ".join(pl_notes)
 
     config.pop("CORE", None)  # legacy key written by older versions
     config.pop("PL", None)
@@ -7708,7 +7765,8 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
         if mismatch:
             bad = ", ".join(f"GPU {i} ({exp} vs {act})" for i, (exp, act) in sorted(mismatch.items()))
             logging.warning(f"NVIDIA locked clock verification failed: {bad}")
-            return True, f"Saved, but locked clock not confirmed on: {bad}. Try applying again or check nvidia-smi."
+            return True, "Saved, but locked clock not confirmed on: %s. Try applying again or check nvidia-smi.%s" % (
+                bad, (" " + pl_note_text) if pl_note_text else "")
 
     # Same verification for locked memory clocks (LMEM): hive applies them with
     # `nvtool --setmem`, which fails just as silently as the core-lock path
@@ -7757,9 +7815,10 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
         if mismatch:
             bad = ", ".join(f"GPU {i} ({exp} vs {act})" for i, (exp, act) in sorted(mismatch.items()))
             logging.warning(f"NVIDIA locked memory clock verification failed: {bad}")
-            return True, f"Saved, but locked memory clock not confirmed on: {bad}. Try applying again or check nvidia-smi."
+            return True, "Saved, but locked memory clock not confirmed on: %s. Try applying again or check nvidia-smi.%s" % (
+                bad, (" " + pl_note_text) if pl_note_text else "")
 
-    return True, ""
+    return True, pl_note_text
 
 @app.route('/api/overclock', methods=['POST'])
 def save_overclock():
