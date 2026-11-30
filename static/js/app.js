@@ -2540,16 +2540,21 @@ function prefillAllOc() {
         const varies = ocFieldVaries(nv[key]);
         el.dataset.varies = varies ? "1" : "";
         el.placeholder = varies ? "varies on this rig" : "";
-        el.title = varies ? `GPUs do not share one value (${(nv[key] || []).join(" ")}). Leave blank to keep each GPU's current value; typing a number sets every GPU to it.` : "";
+        el.dataset.variesTip = varies
+            ? `GPUs do not share one value (${(nv[key] || []).join(" ")}). Leave blank to keep each GPU's current value; typing a number sets every GPU to it.`
+            : "";
+        el.title = el.dataset.variesTip;
     }
     // Laptop GPUs report power.limit as [N/A] and refuse -pl outright, so the
     // PL field only ever produces "Not Supported" in /var/log/nvidia-oc.log.
     const gpus = (lastStatsData && lastStatsData.gpus) || [];
     const plEl = document.getElementById('nvAllPl');
     if (plEl && gpus.length) {
-        const anyPl = gpus.some(g => g.pl_supported !== false);
-        plEl.title = (plEl.title ? plEl.title + " " : "") +
-            (anyPl ? "" : "Every card on this rig locks its own power limit (laptop GPU): a power limit set here is reported as Not Supported and stored as no-limit.");
+        const laptopOnly = !gpus.some(g => g.pl_supported !== false);
+        plEl.dataset.laptopTip = laptopOnly
+            ? "Every card on this rig locks its own power limit (laptop GPU): a power limit set here is reported as Not Supported and stored as no-limit."
+            : "";
+        plEl.title = [plEl.dataset.variesTip, plEl.dataset.laptopTip].filter(Boolean).join(" ");
     }
     const delay = String(nv.delay ?? "").trim();
     document.getElementById('nvAllDelay').value = delay === "0" ? "" : delay;
