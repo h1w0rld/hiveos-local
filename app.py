@@ -6295,6 +6295,19 @@ def is_safe_parameter_value(value):
         return True
     return _SAFE_PARAM_VALUE_RE.match(val_str) is not None
 
+def _oc_flag_on(value):
+    """Overclock checkbox (led / p0 / idle / pill) -> True/False.
+
+    The dashboard posts these as JSON booleans, curl probes and the cloud-style
+    payloads post "1"/"0" strings - both spellings mean the same thing. The old
+    checks read a posted `true` through str() as the text "True", so the range
+    validator answered "NVIDIA led flag must be 0 or 1." and the form's Apply
+    never reached a single rig; the writers saw the same "True" and treated
+    every ticked box as unticked."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
 # Overclock Parameters range check validation
 def validate_overclock_ranges(brand, data):
     # Per-GPU list values (space-separated, e.g. "280 280 100"): validate each
@@ -6356,7 +6369,10 @@ def validate_overclock_ranges(brand, data):
                     return False, "NVIDIA OC apply delay must be between 0 and 3600 seconds."
 
             for flag in ("led", "p0", "idle", "pill"):
-                if flag in data and str(data[flag]).strip() not in ("", "0", "1"):
+                # The dashboard's checkboxes arrive as JSON booleans; only free
+                # text in a flag field is a malformed payload.
+                if flag in data and not isinstance(data[flag], bool) \
+                        and str(data[flag]).strip() not in ("", "0", "1"):
                     return False, f"NVIDIA {flag} flag must be 0 or 1."
                     
         elif brand == "AMD":
@@ -7652,13 +7668,13 @@ def _apply_nvidia_oc(data, apply_all, gpu_index):
     if "delay" in data:
         config["RUNNING_DELAY"] = "" if str(data["delay"]).strip() in ("", "0") else str(data["delay"]).strip()
     if "led" in data:
-        config["LOGO_BRIGHTNESS"] = "0" if str(data["led"]).strip() == "1" else ""
+        config["LOGO_BRIGHTNESS"] = "0" if _oc_flag_on(data["led"]) else ""
     if "p0" in data:
-        config["FORCESTATE"] = "1" if str(data["p0"]).strip() == "1" else ""
+        config["FORCESTATE"] = "1" if _oc_flag_on(data["p0"]) else ""
     if "idle" in data:
-        config["POWERMIZER"] = "2" if str(data["idle"]).strip() == "1" else "1"
+        config["POWERMIZER"] = "2" if _oc_flag_on(data["idle"]) else "1"
     if "pill" in data:
-        config["OHGODAPILL_ENABLED"] = "1" if str(data["pill"]).strip() == "1" else ""
+        config["OHGODAPILL_ENABLED"] = "1" if _oc_flag_on(data["pill"]) else ""
         config["OHGODAPILL_START_TIMEOUT"] = ""
         config["OHGODAPILL_ARGS"] = ""
 

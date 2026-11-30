@@ -10,7 +10,7 @@
 # Usage: tools/deploy_farm.sh [expected-version]
 set -u
 EXPECT="${1:-}"
-NETBIRD=100.127.0
+NETBIRD=100.127.0.
 GIT_RIGS="101 105 109"
 ROOT_RIGS="102 106 107 108"
 RIG4_LAN=192.168.1.104
