@@ -6279,11 +6279,21 @@ def write_shell_config(filepath, config):
             return False
 
 # Strict regex parameter validation to block shell injection
+# Injection guard for overclock/remote-run payload values. The UI sends numbers
+# ("1650 1650"), text fields and JSON booleans (led_enabled -> True); the old
+# digits-only regex rejected every boolean flag, so POST /api/overclock always
+# answered "Malicious character detected inside value 'True'" and OC was never
+# applied on any rig. Structural values pass; strings are checked against a safe
+# token set (the panel standard one: no newlines, no ; | & $ ` quotes).
+_SAFE_PARAM_VALUE_RE = re.compile(r'^[A-Za-z0-9_\-\.:\%\t ,\*]+$')
+
 def is_safe_parameter_value(value):
+    if value is None or isinstance(value, (bool, int, float)):
+        return True
     val_str = str(value).strip()
     if not val_str:
         return True
-    return re.match(r'^^[\-\+]?[0-9\s]+$$', val_str) is not None
+    return _SAFE_PARAM_VALUE_RE.match(val_str) is not None
 
 # Overclock Parameters range check validation
 def validate_overclock_ranges(brand, data):

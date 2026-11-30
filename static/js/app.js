@@ -2513,10 +2513,15 @@ async function submitAllOverclock() {
         core: 'nvAllCore', lcore: 'nvAllLcore', mem: 'nvAllMem', lmem: 'nvAllLmem',
         pl: 'nvAllPl', fan: 'nvAllFan', delay: 'nvAllDelay'
     };
+    // Offsets (core/mem), fan and delay: an empty field means "leave as is".
+    // PL and the locked clocks carry a reset value (0), so they are ALWAYS sent
+    // - dropping the empty field made a cleared power limit un-clearable: the
+    // conf kept the old number and the form showed it again after Apply (RIG6)
+    const CLEARABLE = ['pl', 'lcore', 'lmem'];
     const payload = { brand: 'NVIDIA', gpu: 'all' };
     for (const [key, id] of Object.entries(fields)) {
         const v = document.getElementById(id).value.trim();
-        if (v !== '') payload[key] = v;
+        if (v !== '' || CLEARABLE.includes(key)) payload[key] = v;
     }
     payload.led = document.getElementById('nvAllLed').checked ? '1' : '0';
     payload.pill = document.getElementById('nvAllPill').checked ? '1' : '0';
