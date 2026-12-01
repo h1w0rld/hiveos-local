@@ -33,10 +33,11 @@ def _run(cases):
     inputs (what the user sees when they open the modal and press Apply)."""
     script = _helpers_source() + """
 const cases = JSON.parse(process.argv[2]);
-const CLEARABLE = ['pl', 'lcore', 'lmem'];
+const CLEARABLE = ['pl', 'lcore', 'lmem', 'delay'];
 const out = cases.map(c => {
+    // The real form always has a delay input (blank when RUNNING_DELAY is empty)
     const values = c.fromBaseline
-        ? Object.fromEntries(Object.keys(c.baseline).map(k => [k, ocUniformValue(c.baseline[k])]))
+        ? Object.assign(Object.fromEntries(Object.keys(c.baseline).map(k => [k, ocUniformValue(c.baseline[k])])), { delay: '' })
         : c.values;
     return buildAllOcPayload(values, c.baseline, CLEARABLE);
 });
@@ -68,8 +69,9 @@ def test_open_modal_apply_keeps_varied_values():
     assert out["lmem"] == "1000", out          # uniform -> prefilled as a scalar
     assert out["pl"] == "140", out             # uniform -> prefilled as a scalar
     assert out["core"] == "240", out
-    for k in ("mem", "fan", "delay"):
+    for k in ("mem", "fan",):
         assert k not in out, out               # blank offsets = leave as is
+    assert out["delay"] == "", out             # blank delay = saved as empty (clears)
 
 
 def test_varied_power_limit_list_is_preserved():
@@ -168,12 +170,12 @@ submitOverclock(form, 'ocModal').then(() => process.stdout.write(JSON.stringify(
     return json.loads(proc.stdout)
 
 
-def test_per_gpu_modal_blank_delay_is_not_sent():
-    """RIG-wide RUNNING_DELAY must survive a per-GPU modal edit: the modal
-    prefills delay from stats, and a blank field used to post '0' = clear."""
+def test_per_gpu_modal_blank_delay_clears():
+    """A blank delay field in the per-GPU modal is sent as '0' and clears the
+    rig-wide RUNNING_DELAY (the documented "empty = saved as empty" semantics)."""
     payload = _submit([["index", "2"], ["brand", "NVIDIA"], ["core", "100"],
                        ["delay", ""]])
-    assert "delay" not in payload, payload
+    assert payload["delay"] == "0", payload
     assert payload["core"] == "100" and payload["index"] == 2, payload
 
 

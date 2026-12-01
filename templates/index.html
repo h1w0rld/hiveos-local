@@ -1445,7 +1445,7 @@
                         </div>
                         <div class="col-md-3 col-6">
                             <label for="nvAllDelay" class="form-label small fw-medium mb-1">Delay before applying OC, s</label>
-                            <input type="number" class="form-control form-control-sm bg-dark-input" id="nvAllDelay" placeholder="e.g. 30">
+                            <input type="number" class="form-control form-control-sm bg-dark-input" id="nvAllDelay" placeholder="e.g. 30" title="Empty = saved as empty (no apply delay, clears RUNNING_DELAY)">
                         </div>
                     </div>
                     <div class="row g-2 mt-1 align-items-center small">
@@ -1474,7 +1474,7 @@
                             </div>
                         </div>
                     </div>
-                    <div class="form-text small mt-2 mb-0">Empty clock/power fields are left unchanged. Delay, flags and LEDs apply rig-wide (same as the HiveOS OC modal).</div>
+                    <div class="form-text small mt-2 mb-0">Empty clock/power fields are left unchanged. An empty Delay saves as empty = no apply delay. Delay, flags and LEDs apply rig-wide (same as the HiveOS OC modal).</div>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
@@ -1525,7 +1525,7 @@
                             </div>
                             <div class="col-md-3 col-6">
                                 <label for="nvDelay" class="form-label small fw-medium mb-1">Delay before applying OC, s</label>
-                                <input type="number" class="form-control form-control-sm bg-dark-input" id="nvDelay" name="delay" placeholder="e.g. 30">
+                                <input type="number" class="form-control form-control-sm bg-dark-input" id="nvDelay" name="delay" placeholder="e.g. 30" title="Empty = saved as empty (no apply delay, clears RUNNING_DELAY)">
                             </div>
                         </div>
                         <div class="row g-2 mt-1 align-items-center small">
@@ -2159,7 +2159,7 @@
                             </div>
                             <div class="col-12">
                                 <label for="ocPDelay" class="form-label small fw-medium mb-1">Delay before applying OC, s</label>
-                                <input type="number" class="form-control form-control-sm bg-dark-input" id="ocPDelay" placeholder="e.g. 30">
+                                <input type="number" class="form-control form-control-sm bg-dark-input" id="ocPDelay" placeholder="e.g. 30" title="Empty = saved as empty (no apply delay, clears RUNNING_DELAY)">
                             </div>
                         </div>
                         <div id="ocListHint" class="form-text small text-info mt-1" style="min-height:1.2em"></div>

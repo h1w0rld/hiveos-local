@@ -2436,13 +2436,9 @@ async function submitOverclock(formElement, modalId) {
             payload[key] = parseInt(value);
         } else if (key === 'brand') {
             payload[key] = value;
-        } else if (key === 'delay' && value.trim() === '') {
-            // Blank delay in the per-GPU modal = unchanged: delay is the
-            // rig-wide RUNNING_DELAY, and posting '0' for it would wipe the
-            // value set for the whole rig by the all-GPU form (mirrors the
-            // all-GPU payload, which only sends non-empty delay). Type 0 to
-            // clear it explicitly.
         } else {
+            // Blank delay is sent as '0' like every other blank field: it
+            // clears the rig-wide RUNNING_DELAY (no apply delay).
             payload[key] = value.trim() === '' ? '0' : value.trim();
         }
     });
@@ -2577,11 +2573,13 @@ async function submitAllOverclock() {
         core: 'nvAllCore', lcore: 'nvAllLcore', mem: 'nvAllMem', lmem: 'nvAllLmem',
         pl: 'nvAllPl', fan: 'nvAllFan', delay: 'nvAllDelay'
     };
-    // Offsets (core/mem), fan and delay: an empty field means "leave as is".
-    // PL and the locked clocks carry a reset value (0), so they are ALWAYS sent
-    // - dropping the empty field made a cleared power limit un-clearable: the
-    // conf kept the old number and the form showed it again after Apply (RIG6)
-    const CLEARABLE = ['pl', 'lcore', 'lmem'];
+    // Offsets (core/mem), fan: an empty field means "leave as is".
+    // PL, the locked clocks and Delay carry a reset value, so they are ALWAYS
+    // sent - dropping the empty field made a cleared power limit un-clearable:
+    // the conf kept the old number and the form showed it again after Apply
+    // (RIG6). For Delay the reset value is empty = no apply delay (RUNNING_DELAY
+    // is cleared); a typed 0 has the same effect.
+    const CLEARABLE = ['pl', 'lcore', 'lmem', 'delay'];
     if (!_ocAllBaseline) {
         // No per-GPU baseline yet (stats never fetched): a blank CLEARABLE field
         // would be sent as the reset value and wipe locks/limits we cannot see.

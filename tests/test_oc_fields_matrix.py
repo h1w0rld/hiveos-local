@@ -188,6 +188,8 @@ def section_single_gpu():
 def section_delay():
     c, _ = ok(base(delay="0"))
     check("delay 0 clears RUNNING_DELAY", c["RUNNING_DELAY"] == "", c["RUNNING_DELAY"])
+    c, _ = ok(base(delay=""))
+    check("delay '' clears RUNNING_DELAY (saved as empty)", c["RUNNING_DELAY"] == "", c["RUNNING_DELAY"])
     c, _ = ok(base(delay="300"))
     check("delay 300 accepted (hive MAX_DELAY)", c["RUNNING_DELAY"] == "300", c["RUNNING_DELAY"])
     c, _ = ok(base(delay="29"))
