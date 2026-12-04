@@ -232,6 +232,73 @@ def _write_self_entry_snapshot(entry):
         logging.error(f"Failed to save cluster self entry snapshot: {e}")
         return False
 
+def _shares_access_host(entry_a, entry_b):
+    """True when two rig entries point at least one SSH access at the same host."""
+    def _hosts(entry):
+        hosts = set()
+        for acc in (entry.get("accesses") or []):
+            if isinstance(acc, dict):
+                h = str(acc.get("host", "")).strip().lower()
+                if h:
+                    hosts.add(h)
+        return hosts
+    return bool(_hosts(entry_a) & _hosts(entry_b))
+
+def _drop_self_name_ghosts(state):
+    """Two rig entries must never share a name: a duplicate is a stale ghost of an
+    earlier identity of the SAME rig (a panel re-born with a new self_id while its
+    old entry survived, or an install whose first boot raced the import bootstrap -
+    observed on RIG7/RIG8, imported 2 Oct: both entries lived for over a month).
+
+    The local panel is the only authority on its own identity (self_id + the
+    cluster-self-id sidecar), so any non-self entry claiming our name is a ghost:
+    tombstone it (deletes propagate to peers) and drop it from named clusters.
+
+    Safety: touch nothing when the same-named entry could be a DIFFERENT machine -
+    that is, when both entries have SSH accesses and none of the hosts overlap.
+    An explicitly re-added rig clears the tombstone (api_cluster_rig_save)."""
+    self_id = state.get("self_id")
+    if not self_id:
+        return False
+    self_entry = next((r for r in state.get("rigs", []) if r.get("id") == self_id), None)
+    if self_entry is None:
+        return False
+    self_name = str(self_entry.get("name", "")).strip()
+    if not self_name:
+        return False
+    now = int(time.time())
+    ghosts, kept = [], []
+    for r in state.get("rigs", []):
+        if (r.get("id") != self_id
+                and str(r.get("name", "")).strip() == self_name
+                and (_shares_access_host(r, self_entry)
+                     or not (r.get("accesses") or [])
+                     or not (self_entry.get("accesses") or []))):
+            ghosts.append(r)
+        else:
+            kept.append(r)
+    if not ghosts:
+        return False
+    removed = state.setdefault("removed", [])
+    for g in ghosts:
+        try:
+            g_ts = int(g.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            g_ts = 0
+        removed.append({"id": g["id"], "type": "rig",
+                        "name": g.get("name", self_name),
+                        "updated_at": max(g_ts, now)})
+        logging.error(f"Cluster merge: duplicate rig name '{self_name}' - tombstoning ghost "
+                      f"{str(g.get('id'))[:8]}... (self is {str(self_id)[:8]}...)")
+    state["rigs"] = kept
+    ghost_ids = {g["id"] for g in ghosts}
+    for c in state.get("clusters", []):
+        ids = c.get("rig_ids")
+        if isinstance(ids, list) and ghost_ids & {str(x) for x in ids}:
+            c["rig_ids"] = [x for x in ids if str(x) not in ghost_ids]
+            c["updated_at"] = now
+    return True
+
 def load_cluster_state():
     state = {
         "cluster_name": "",
@@ -316,6 +383,9 @@ def load_cluster_state():
             r["password"] = str(app.config.get('ACCESS_PASSWORD', ''))
         else:
             r["is_self"] = False
+    # A rig entry may never share its name with our own identity (a stale ghost of
+    # an earlier self_id) - tombstone it so the duplicate dies on every peer
+    _drop_self_name_ghosts(state)
     return state
 
 def save_cluster_state(state):
@@ -13147,6 +13217,13 @@ def api_cluster_rig_delete():
     if rig is None:
         return jsonify({"success": False, "message": "Rig not found."}), 404
     state["rigs"] = [r for r in state["rigs"] if r.get("id") != rig_id]
+    # Drop the rig from named clusters too, otherwise dead ids linger in rig_ids
+    now = int(time.time())
+    for c in state.get("clusters", []):
+        ids = c.get("rig_ids")
+        if isinstance(ids, list) and rig_id in {str(x) for x in ids}:
+            c["rig_ids"] = [x for x in ids if str(x) != rig_id]
+            c["updated_at"] = now
     # Tombstone the deletion so peers drop the rig on the next sync instead of pushing it back
     removed = [t for t in state.get("removed", []) if t.get("id") != rig_id]
     try:
