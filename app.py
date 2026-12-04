@@ -386,6 +386,19 @@ def load_cluster_state():
     # A rig entry may never share its name with our own identity (a stale ghost of
     # an earlier self_id) - tombstone it so the duplicate dies on every peer
     _drop_self_name_ghosts(state)
+    # Tombstoned rig ids can never be cluster members: a stale-but-newer member
+    # list from a peer may still carry a just-deleted id (last-writer-wins merge
+    # of the rig_ids list) - strip it here so the cleaned copy spreads on push
+    rig_tomb_ids = {str(t.get("id")) for t in state.get("removed", [])
+                    if isinstance(t, dict) and t.get("type", "rig") == "rig"}
+    if rig_tomb_ids:
+        for c in state.get("clusters", []):
+            ids = c.get("rig_ids")
+            if isinstance(ids, list):
+                filtered = [x for x in ids if str(x) not in rig_tomb_ids]
+                if len(filtered) != len(ids):
+                    c["rig_ids"] = filtered
+                    c["updated_at"] = int(time.time())
     return state
 
 def save_cluster_state(state):
@@ -453,8 +466,14 @@ def clean_cluster_entry(entry):
 
 def merge_clusters(base_clusters, incoming_clusters, removed):
     """Merge named clusters by id; the entry with the newer updated_at wins.
-    Cluster tombstones (removed entries with type 'cluster') suppress deletions."""
+    Cluster tombstones (removed entries with type 'cluster') suppress deletions.
+    Rig tombstones are subtracted from every member list: a last-writer-wins
+    merge of the rig_ids LIST can re-introduce a rig id that another panel just
+    deleted (observed live: a cleaned copy lost to a stale-but-newer copy and a
+    tombstoned ghost lingered in the member list)."""
     removed_ids = {t.get("id") for t in (removed or []) if t.get("type") == "cluster"}
+    rig_tomb_ids = {str(t.get("id")) for t in (removed or [])
+                    if t.get("type", "rig") == "rig"}
     by_id = {}
     for c in base_clusters or []:
         if isinstance(c, dict) and c.get("id"):
@@ -477,7 +496,15 @@ def merge_clusters(base_clusters, incoming_clusters, removed):
                 inc_ts = cur_ts = 0
             if inc_ts > cur_ts:
                 by_id[clean["id"]] = clean
-    return [c for cid, c in by_id.items() if cid not in removed_ids]
+    result = [c for cid, c in by_id.items() if cid not in removed_ids]
+    for c in result:
+        ids = c.get("rig_ids")
+        if isinstance(ids, list) and rig_tomb_ids:
+            filtered = [x for x in ids if str(x) not in rig_tomb_ids]
+            if len(filtered) != len(ids):
+                c["rig_ids"] = filtered
+                c["updated_at"] = int(time.time())
+    return result
 
 def resolve_jump_host(access):
     """Resolve an access' jump reference (jump_id) against the shared jump server
