@@ -310,7 +310,16 @@ def load_cluster_state():
         "clusters": [],
         # Fan-assist quorum: {panel_key: {ts, key: 'off'|'on:N', step, hot, rig, id}}.
         # Every panel writes its own entry every tick; the majority decides.
-        "fan_votes": {}
+        "fan_votes": {},
+        # Powercycle quorum: {voter|target: {ts, voter, voter_name, rig_id,
+        # dead, probe}}. Every panel writes its DIRECT probe result for every
+        # non-self rig on each powercycle tick; the action requires independent
+        # dead votes (2 on a 5+ rig farm, unanimity on 2-3 rigs).
+        "power_votes": {},
+        # Leader heartbeat: {panel_id: {ts, id, name}}. The lowest-id alive
+        # panel is the actor; a missing heartbeat older than
+        # HA_PC_LEADER_GRACE makes the next panel take over (2-3 missed ticks).
+        "pc_heartbeats": {}
     }
     try:
         if os.path.exists(CLUSTER_CONF):
@@ -322,7 +331,8 @@ def load_cluster_state():
                     data = json.load(f)
             if isinstance(data, dict):
                 for k in ("cluster_name", "self_id", "sync_interval", "rigs", "removed",
-                          "jump_hosts", "clusters", "fan_votes"):
+                          "jump_hosts", "clusters", "fan_votes", "power_votes",
+                          "pc_heartbeats"):
                     if k in data:
                         state[k] = data[k]
             else:
@@ -370,6 +380,8 @@ def load_cluster_state():
     state["clusters"] = [c for c in state.get("clusters", [])
                          if isinstance(c, dict) and c.get("id")]
     state["fan_votes"] = merge_fan_votes(state.get("fan_votes"), None)
+    state["power_votes"] = merge_power_votes(state.get("power_votes"), None)
+    state["pc_heartbeats"] = merge_pc_heartbeats(state.get("pc_heartbeats"), None)
     if not os.path.exists(CLUSTER_CONF):
         save_cluster_state(state)
     try:
@@ -3483,7 +3495,106 @@ def _heal_check_gpu_reset(st, report):
         report["notes"].append("GPU reset reboot deferred (%s)" % desc)
 
 
-def _heal_try_powercycle(reason):
+def _gpu_xid79_events():
+    """dmesg lines proving a card fell off the PCIe bus (Xid 79)."""
+    try:
+        res = subprocess.run(["dmesg"], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, timeout=10)
+        out = res.stdout if res.returncode == 0 else ""
+    except Exception:
+        out = ""
+    ev = []
+    for line in (out or "").splitlines():
+        low = line.lower()
+        if re.search(r"xid\s*\(pci:[^)]+\):\s*79\b", low) or "fallen off the bus" in low:
+            ev.append(line.strip()[:200])
+    return ev
+
+
+def _heal_check_gpu_fallen(st, report=None, fast=False):
+    """Fast detection of Xid 79 / 'GPU has fallen off the bus': a card cannot
+    come back without a machine-level reset, so act immediately instead of
+    waiting minutes of zero hashrate. First attempt: local sreboot (no quiet
+    hours). If the fault is still present after that reboot (or the reboot did
+    not happen within 3 min): cold plug cycle via the quorum request."""
+    now = int(time.time())
+    events = _gpu_xid79_events()
+    if not events:
+        if st.get("xid79_since"):
+            st["xid79_since"] = 0
+            st["xid79_detail"] = ""
+            try:
+                _self_rig_fault_clear("xid79")
+            except Exception:
+                pass
+        return False
+    detail = events[-1][:160]
+    st["xid79_since"] = int(st.get("xid79_since") or now)
+    st["xid79_detail"] = detail
+    try:
+        _self_rig_fault_set("xid79", now=now, stage="detecting", reason=detail)
+    except Exception:
+        pass
+    if report is not None:
+        report["notes"].append("GPU Xid 79 / fallen off bus: %s" % detail)
+    boot_started = int(now - _uptime_seconds())
+    prev_boot = int(st.get("xid79_boot_id") or 0)
+    prev_reboot = int(st.get("xid79_reboot_ts") or 0)
+    last_escalated = int(st.get("xid79_escalated_ts") or 0)
+    if prev_boot != boot_started:
+        st["xid79_boot_id"] = boot_started
+        # A fresh boot after our sreboot still shows Xid 79 -> escalate cold.
+        if prev_reboot and boot_started > prev_reboot + 5 and now - last_escalated > 1800:
+            return _heal_xid79_escalate(st, report, now, detail)
+    if not prev_reboot:
+        nst = _net_heal_state_load()
+        issued, desc = _net_heal_try_reboot(
+            nst, "GPU Xid 79 / fallen off the bus: %s" % detail)
+        _net_heal_state_save(nst)
+        if issued:
+            st["xid79_reboot_ts"] = now
+            st["last_action"] = "GPU Xid 79 - " + desc
+            if report is not None:
+                report["fixed"].append(st["last_action"])
+            logging.warning("Self-heal: %s", st["last_action"])
+            record_metrics_event("danger", "Self-heal: " + st["last_action"])
+            try:
+                _self_rig_fault_set("xid79", now=now, stage="rebooting", reason=detail)
+            except Exception:
+                pass
+            return True
+        if report is not None:
+            report["notes"].append("GPU Xid 79 reboot deferred (%s)" % desc)
+        return False
+    # Same boot and reboot did not happen in 3 min -> escalate; or new boot
+    # handled above already.
+    if int(st.get("xid79_boot_id") or 0) == boot_started and \
+            now - prev_reboot > 180 and now - last_escalated > 1800:
+        return _heal_xid79_escalate(st, report, now, detail)
+    return False
+
+
+def _heal_xid79_escalate(st, report, now, detail):
+    try:
+        _self_rig_fault_set("xid79", now=now, stage="plug_cycle", reason=detail)
+    except Exception:
+        pass
+    issued, desc = _heal_try_powercycle(
+        "GPU Xid 79 / fallen off the bus persists: %s" % detail)
+    st["xid79_escalated_ts"] = now
+    if issued:
+        st["last_action"] = "GPU Xid 79 - %s" % desc
+        if report is not None:
+            report["fixed"].append(st["last_action"])
+        logging.warning("Self-heal: %s", st["last_action"])
+        record_metrics_event("danger", "Self-heal: " + st["last_action"])
+        return True
+    if report is not None:
+        report["notes"].append("GPU Xid 79 plug cycle deferred (%s)" % desc)
+    return False
+
+
+def _heal_try_powercycle(reason, no_sreboot=False):
     """Power cycle this rig through its HA smart plug - DELEGATED to a peer panel.
 
     The rig must never cut its own plug from inside this process: the machine
@@ -3492,11 +3603,13 @@ def _heal_try_powercycle(reason):
     heal saw 7/8 GPUs after boot, "power cycled" itself at 13:07 UTC and the
     farm sat blind for 4 h because the worker refuses to touch an OFF plug).
     We therefore drop a request into the cluster state and a peer runs the
-    off -> dwell -> on sequence. Falls back to sreboot when no peer can help.
-    Returns (issued, description)."""
+    off -> dwell -> on sequence. Falls back to sreboot when no peer can help
+    (unless no_sreboot=True: e.g. a USB dongle missing from the bus is proven
+    not to recover by a reboot). Returns (issued, description)."""
     conf = _ha_load_conf()
     if not _ha_conf_valid(conf):
-        # No HA config - fall back to sreboot
+        if no_sreboot:
+            return False, "no HA config and reboot cannot help"
         nst = _net_heal_state_load()
         issued, desc = _net_heal_try_reboot(nst, reason + " (fallback: no HA)")
         _net_heal_state_save(nst)
@@ -3504,6 +3617,8 @@ def _heal_try_powercycle(reason):
     requested, detail = _ha_request_peer_powercycle(reason)
     if requested:
         return True, "peer power cycle requested (%s) - %s" % (detail, reason)
+    if no_sreboot:
+        return False, "no peer can run the plug cycle (%s)" % detail
     # No peer can run it (alone on the farm, no plug, lived-in room): sreboot
     nst = _net_heal_state_load()
     issued, desc = _net_heal_try_reboot(nst, reason + " (fallback: %s)" % detail)
@@ -3511,12 +3626,13 @@ def _heal_try_powercycle(reason):
     return issued, desc
 
 
-def _ha_request_peer_powercycle(reason):
+def _ha_request_peer_powercycle(reason, action="plug_cycle"):
     """Ask another panel to power cycle THIS rig (self-service power cycle).
 
-    Writes {"ts", "reason"} into our own rig entry in cluster.json; the peer
-    powercycle worker picks it up within a tick or two and runs the plug cycle.
-    Returns (requested, detail)."""
+    Writes {"ts", "action", "reason"} into our own rig entry in cluster.json;
+    the peer powercycle worker picks it up within a tick or two and runs the
+    plug cycle. Also fast-pushes the request to peers so it never waits for a
+    full cluster sync cycle. Returns (requested, detail)."""
     try:
         state = load_cluster_state()
     except Exception as e:
@@ -3546,12 +3662,20 @@ def _ha_request_peer_powercycle(reason):
     if not alive:
         return False, "no reachable peer to run the cycle"
     now = int(time.time())
-    rig["pc_request"] = {"ts": now, "reason": str(reason)[:200]}
+    req = {"ts": now, "action": str(action or "plug_cycle"),
+           "reason": str(reason)[:200]}
+    rig["pc_request"] = req
+    _rig_fault_set(rig, "self_request", now, stage="requested", reason=req["reason"])
     rig["updated_at"] = now
     try:
         save_cluster_state(state)
     except Exception as e:
         return False, "cluster state write failed: %s" % (e,)
+    # fast lane: push the request to peers immediately
+    try:
+        _ha_pc_push_request(rig.get("id"), req, alive)
+    except Exception:
+        pass
     logging.warning("Self-heal: asked peer panel(s) %s for a power cycle - %s",
                     ", ".join(alive), reason)
     return True, "peer %s" % alive[0]
@@ -3568,13 +3692,102 @@ def _ha_pc_request_ts(rig):
         return 0
 
 
+def _ha_pc_push_request(rig_id, req, peer_ids=None):
+    """Fast lane: push a self-powercycle request to peer panels immediately."""
+    if not rig_id or not isinstance(req, dict):
+        return
+
+    def _push():
+        try:
+            state = load_cluster_state()
+            peers = peer_ids or [r.get("id") for r in state.get("rigs", [])
+                                 if r.get("id") and r.get("id") != state.get("self_id")]
+            for rig in state.get("rigs", []):
+                if not isinstance(rig, dict) or rig.get("id") not in peers:
+                    continue
+                if not rig.get("accesses"):
+                    continue  # unit-test fixtures / remote without routes
+                try:
+                    cluster_remote_api(rig, "POST", "api/ha/pcvote",
+                                       body={"requests": {rig_id: req}}, timeout=4)
+                except Exception:
+                    pass
+        except Exception as e:
+            logging.error(f"HA power: fast request push failed: {e}")
+
+    threading.Thread(target=_push, daemon=True, name="ha-pc-request-push").start()
+
+
+_HA_PC_PUSHED_VOTES = {}
+_HA_PC_LEADER_MISSING = {}
+
+
+def _ha_pc_push_votes(state, votes, wait=False):
+    """Fast lane for direct-probe votes: push only CHANGED dead/alive results
+    so the peer quorum is fresh without waiting for the cluster sync cycle."""
+    if not isinstance(votes, dict) or not votes:
+        return
+    changed = {}
+    for key, v in votes.items():
+        if not isinstance(v, dict):
+            continue
+        sig = (bool(v.get("dead")), int(v.get("ts") or 0) // max(1, HA_PC_VOTE_TTL // 2))
+        if _HA_PC_PUSHED_VOTES.get(key) != sig:
+            changed[key] = dict(v)
+            _HA_PC_PUSHED_VOTES[key] = sig
+    if not changed:
+        return
+    payload = changed
+
+    def _push():
+        try:
+            st = load_cluster_state()
+            for rig in st.get("rigs", []):
+                if not isinstance(rig, dict) or rig.get("id") == st.get("self_id"):
+                    continue
+                if not rig.get("accesses"):
+                    continue  # unit-test fixtures / remote without routes
+                try:
+                    cluster_remote_api(rig, "POST", "api/ha/pcvote",
+                                       body={"votes": payload}, timeout=4)
+                except Exception:
+                    pass
+        except Exception as e:
+            logging.error(f"HA power: fast vote push failed: {e}")
+
+    t = threading.Thread(target=_push, daemon=True, name="ha-pc-vote-push")
+    t.start()
+    if wait:
+        t.join(timeout=30)
+
+
+def _ha_remote_reboot(rig):
+    """Best-effort SSH sreboot for a peer that requested action='reboot'."""
+    try:
+        accesses = [a for a in _ordered_rig_accesses(rig) if a.get("host")]
+    except Exception:
+        accesses = []
+    for a in accesses:
+        try:
+            ok, _out, _err = run_ssh_command(
+                a, "nohup bash -c 'sleep 1; sudo /hive/sbin/sreboot' "
+                   "> /dev/null 2>&1 & echo ok", timeout=6)
+            if ok:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _ha_pc_delegated_cycle(conf, state, rig, rec, st, now, panels, name, req_ts):
     """Run a plug cycle that ANOTHER panel requested for itself.
     Returns True when the request was handled (or claimed by another actor)."""
     rid = rig.get("id")
     reason = ""
+    action = "plug_cycle"
     if isinstance(rig.get("pc_request"), dict):
         reason = str(rig["pc_request"].get("reason") or "")
+        action = str(rig["pc_request"].get("action") or "plug_cycle")
     actor = next((p for p in panels if p != rid), None)
     if actor is None:
         # Only the requester is alive - nobody can run its cycle
@@ -3585,15 +3798,46 @@ def _ha_pc_delegated_cycle(conf, state, rig, rec, st, now, panels, name, req_ts)
         rec["last_result"] = "request: waiting for %s" % actor
         _ha_save_state(st)
         return True
+    # Single in-flight job guard: another panel may already be running it.
+    job = rig.get("pc_job")
+    if isinstance(job, dict) and job.get("ts") and \
+            now - int(job.get("ts") or 0) < HA_PC_JOB_TTL and \
+            job.get("state") == "running" and job.get("actor") != state.get("self_id"):
+        rec["last_result"] = "request: job held by %s" % job.get("actor")
+        _ha_save_state(st)
+        return True
     plug = rig.get("ha_plug")
     age_min = max(0, int((now - req_ts) / 60))
-    _ha_pc_log("%s asked for a plug cycle (%d min ago, %s) - running it here"
-               % (name, age_min, reason or "no reason"))
+    _ha_pc_log("%s asked for a %s (%d min ago, %s) - running it here"
+               % (name, action, age_min, reason or "no reason"))
     record_metrics_event("danger",
-        "HA powercycle (requested by %s): plug cycle%s"
-        % (name, (": " + reason) if reason else ""))
+        "HA powercycle (requested by %s): %s%s"
+        % (name, action, (": " + reason) if reason else ""))
+    if action == "reboot" and _ha_remote_reboot(rig):
+        rig["pc_request"] = None
+        rig["pc_job"] = {"id": uuid.uuid4().hex[:12], "ts": int(now),
+                         "actor": state.get("self_id"), "kind": "reboot",
+                         "state": "done"}
+        rig["pc_last_cycle"] = int(now)
+        rig["updated_at"] = int(now)
+        try:
+            save_cluster_state(state)
+        except Exception:
+            pass
+        rec["last_result"] = "request: remote reboot issued"
+        rec["down_since"] = None
+        _ha_save_state(st)
+        return True
     plug_state, _age, err = _ha_fan_power_state_for_entity(conf, plug)
+    if plug_state is None:
+        # Actor must actually see HA before touching anything.
+        rec["last_result"] = "request: HA unreachable (%s)" % (err or "?")
+        _ha_save_state(st)
+        return True
+    rig["pc_job"] = {"id": uuid.uuid4().hex[:12], "ts": int(now),
+                     "actor": state.get("self_id"), "kind": action, "state": "running"}
     ok = False
+    err_on = err or ""
     if plug_state == "off":
         our_off = float(rec.get("our_off_at") or rig.get("pc_off_at") or 0)
         if not (our_off and now - our_off <= HA_PC_OUR_OFF_TTL):
@@ -3603,6 +3847,7 @@ def _ha_pc_delegated_cycle(conf, state, rig, rec, st, now, panels, name, req_ts)
             rec["last_result"] = "plug OFF (manual) - hands off"
             rec["down_since"] = None
             rig["pc_request"] = None
+            rig["pc_job"] = None
             rig["updated_at"] = int(now)
             try:
                 save_cluster_state(state)
@@ -3624,6 +3869,7 @@ def _ha_pc_delegated_cycle(conf, state, rig, rec, st, now, panels, name, req_ts)
             rec["last_result"] = "request: failed to turn plug off (%s)" % err_off
             record_metrics_event("danger",
                 "HA powercycle %s (requested): turn OFF failed (%s)" % (name, err_off))
+            rig["pc_job"] = None
             _ha_save_state(st)
             return True
         # Same marker as the autonomous path: if this panel dies during the dwell
@@ -3652,6 +3898,15 @@ def _ha_pc_delegated_cycle(conf, state, rig, rec, st, now, panels, name, req_ts)
         rig["pc_off_at"] = None
         rig["pc_request"] = None
         rig["pc_last_cycle"] = int(now)
+        boot_wait = _ha_boot_wait_estimate(rec)
+        rig["pc_job"] = {"id": (rig.get("pc_job") or {}).get("id", uuid.uuid4().hex[:12]),
+                         "ts": int(now), "actor": state.get("self_id"),
+                         "kind": action, "state": "done"}
+        rec["post_cycle_until"] = int(now + HA_POWER_DWELL + boot_wait)
+        _rig_fault_set(rig, (rig.get("fault") or {}).get("kind") or "self_request",
+                       now, stage="served",
+                       attempts=int((rig.get("fault") or {}).get("attempts") or 0) + 1,
+                       expected_up_by=int(now + HA_POWER_DWELL + boot_wait))
         rig["updated_at"] = int(now)
         try:
             save_cluster_state(state)
@@ -3665,6 +3920,7 @@ def _ha_pc_delegated_cycle(conf, state, rig, rec, st, now, panels, name, req_ts)
         _ha_pc_log("%s requested cycle served (off %ds -> on)" % (name, HA_POWER_DWELL))
     else:
         rec["last_result"] = "request: turn ON failed (%s)" % err_on
+        rig["pc_job"] = None
         record_metrics_event("danger",
             "HA powercycle %s (requested): turn ON failed (%s) - CHECK THE PLUG IN HA"
             % (name, err_on))
@@ -3789,6 +4045,11 @@ def heal_run_check():
     except Exception as e:
         logging.error("Self-heal: gpu reset check failed: %s", e)
         report["notes"].append("gpu reset check failed: %s" % e)
+    try:
+        _heal_check_gpu_fallen(st, report)
+    except Exception as e:
+        logging.error("Self-heal: gpu fallen-off-bus check failed: %s", e)
+        report["notes"].append("gpu fallen-off-bus check failed: %s" % e)
     try:
         _heal_check_zombie(st, report)
     except Exception as e:
@@ -4060,6 +4321,16 @@ def _miner_guard_tick():
         return
     st = _heal_state_load()
     now = int(time.time())
+    # Xid 79 / GPU fallen off the bus: act immediately (local sreboot, then
+    # plug cycle on a second boot) instead of waiting for zero-hash timers.
+    try:
+        acted = _heal_check_gpu_fallen(st, None, fast=True)
+        if acted or st.get("xid79_since") or st.get("xid79_boot_id"):
+            _heal_state_save(st)
+        if acted:
+            return
+    except Exception as e:
+        logging.error("Miner fast guard: gpu xid79 check failed: %s", e)
 
     if os.path.exists(MINER_RUN_FLAG):
         khs = _khs_value()
@@ -4203,14 +4474,19 @@ def api_heal_status():
 NET_HEAL_STATE_PATH = os.path.join(HIVE_CONFIG_DIR, "net_heal.json")
 NET_HEAL_WPA_CONF = "/etc/wpa_supplicant/wpa_supplicant.conf"
 NET_HEAL_NETPLAN_DIR = "/etc/netplan"
-NET_HEAL_CHECK_INTERVAL = 60        # probe period
+NET_HEAL_CHECK_INTERVAL = 30        # probe period (fast detection for USB/dongle loss)
 NET_HEAL_BOOT_DELAY = 240           # wifi needs time to associate after boot
-NET_HEAL_GRACE = 240                # external causes (router/AP reboot) self-heal in this window
-NET_HEAL_STEP_GAP = 120             # give each recovery step this long to take effect
-NET_HEAL_REBOOT_ARM = 600           # ladder exhausted -> still dead this long -> reboot eligible
+NET_HEAL_GRACE = 45                 # external causes (router/AP reboot) self-heal briefly
+NET_HEAL_STEP_GAP = 25              # give each recovery step this long to take effect
+NET_HEAL_REBOOT_ARM = 30            # ladder exhausted -> still dead this long -> reboot eligible
 NET_HEAL_REBOOT_GAP = 6 * 3600      # min time between net-heal reboots
-NET_HEAL_REBOOT_QUIET = (23, 8)     # local hours: reboot deferred (loud fans at night)
-NET_HEAL_REBOOT_RETRY = 600         # deferred reboot (quiet hours/rate limit): retry pacing
+NET_HEAL_REBOOT_QUIET = (0, 0)      # emergency recovery is never deferred for quiet hours
+NET_HEAL_REBOOT_RETRY = 300         # deferred reboot (rate limit): retry pacing
+NET_HEAL_USB_SYSFS = "/sys/bus/usb/devices"   # USB bus scan root (tests redirect)
+NET_HEAL_USB_DELAY = 20             # usb-no-netdev: reset/reload after this observation window
+NET_HEAL_USB_RETRY = 600            # min gap between peer plug-cycle requests on usb-missing
+NET_HEAL_USB_DRIVERS = ("rtl8xxxu", "8188eu", "rtl8188eu", "rtl88xxau", "mt7601u")
+NET_HEAL_USB_PRODUCTS = ("8178", "8179", "818b", "817a", "8192", "8812", "8813", "b812")
 NET_HEAL_FLAP_WINDOW = 3600         # flap-storm accumulator window
 NET_HEAL_FLAP_THRESHOLD = 4         # short outages within the window -> storm -> ladder
 NET_HEAL_FLAP_MAX_LEN = 600         # an outage longer than this is an outage, not a flap
@@ -4251,7 +4527,12 @@ def _net_heal_state_load():
               # 20MHz enforcement) must be listed here or the hourly retry
               # limit and the 3-attempt fail cap reset on every panel restart
               # (deploy/crash), re-triggering ip link down + driver reload.
-              "bw_fix": None}
+              "bw_fix": None,
+              # USB Wi-Fi dongle classifier state: a dongle that vanished from
+              # the USB bus cannot be fixed by a reboot (18 h incident) - it
+              # needs a cold plug cycle requested through the cluster.
+              "usb_wifi_present": False, "usb_reset_ts": 0,
+              "usb_req_ts": 0, "usb_devices": []}
         # Newest valid copy wins between the primary file and the `.fallback`
         # file written when the primary inode is wedged by ntfs-3g (RIG6: every
         # rename onto net_heal.json returned ENOENT while every other store on
@@ -4406,6 +4687,73 @@ def _net_heal_detect_driver(iface):
     except Exception:
         pass
     return ""
+
+def _net_heal_usb_wifi_devices():
+    """Wi-Fi USB dongles currently visible on the USB bus.
+
+    Scans NET_HEAL_USB_SYSFS (configurable for tests): a device matches when
+    its driver symlink points at one of NET_HEAL_USB_DRIVERS or its vendor/
+    product pair is a known Realtek WLAN dongle. Returns a list of dicts
+    {dev, vendor, product, driver}."""
+    base = NET_HEAL_USB_SYSFS
+    out = []
+    try:
+        names = sorted(os.listdir(base))
+    except Exception:
+        return out
+    for name in names:
+        dev = os.path.join(base, name)
+        if not os.path.isdir(dev):
+            continue
+        vendor = product = drv = ""
+        try:
+            with open(os.path.join(dev, "idVendor")) as f:
+                vendor = f.read().strip().lower()
+        except Exception:
+            pass
+        try:
+            with open(os.path.join(dev, "idProduct")) as f:
+                product = f.read().strip().lower()
+        except Exception:
+            pass
+        try:
+            dlink = os.path.join(dev, "driver")
+            if os.path.lexists(dlink):
+                drv = os.path.basename(os.path.realpath(dlink))
+        except Exception:
+            drv = ""
+        if drv in NET_HEAL_USB_DRIVERS or (
+                vendor == "0bda" and product in NET_HEAL_USB_PRODUCTS):
+            out.append({"dev": dev, "vendor": vendor, "product": product,
+                        "driver": drv})
+    return out
+
+
+def _net_heal_usb_reset(st, devices=None):
+    """Quick USB recovery (15-20 s): authorized 0->1 + driver reload.
+
+    Returns (ok, description). Used only when the dongle IS on the bus but the
+    netdev vanished; when it is absent from the bus this cannot help and the
+    caller requests a cold plug cycle instead."""
+    devs = devices if devices is not None else _net_heal_usb_wifi_devices()
+    actions = []
+    for d in devs:
+        auth = os.path.join(d.get("dev") or "", "authorized")
+        try:
+            with open(auth, "w") as f:
+                f.write("0")
+            time.sleep(0.3)
+            with open(auth, "w") as f:
+                f.write("1")
+            actions.append("usb authorized 0->1 %s" % os.path.basename(d.get("dev") or ""))
+        except Exception:
+            pass
+    drv = st.get("driver") or next((d.get("driver") for d in devs if d.get("driver")), "")
+    if drv:
+        _net_heal_run("sh -c 'modprobe -r %s; sleep 1; modprobe %s'" % (drv, drv), 40)
+        actions.append("driver reload %s" % drv)
+    return bool(actions), "; ".join(actions) or "no usb action possible"
+
 
 def _net_heal_bw_param(drv, name):
     """Current value of a module parameter, or None when the driver has no
@@ -4720,6 +5068,7 @@ def _net_heal_apply_step(step, st, iface):
     return False, "unknown step"
 
 def _net_heal_reset_broken(st):
+    was_usb = str(st.get("layer") or "").startswith("usb-")
     st["state"] = "ok"
     st["layer"] = ""
     st["broken_since"] = 0
@@ -4729,6 +5078,12 @@ def _net_heal_reset_broken(st):
     st["wan_down_noted"] = False
     st["peer_check_ts"] = 0
     st["soft_cycle_ts"] = 0
+    if was_usb:
+        st["usb_reset_ts"] = 0
+        try:
+            _self_rig_fault_clear("usb_missing")
+        except Exception:
+            pass
 
 def _net_heal_peer_inet_verdict():
     """Classify a persistent 'gateway OK + internet dead' with cluster evidence.
@@ -4906,13 +5261,92 @@ def _net_heal_recovery_gate(st, iface, now, had_problem):
     return True
 
 
+def _net_heal_usb_request_cycle(st, reason, now):
+    """USB fault cannot be fixed locally (reboot does not help): request a cold
+    plug cycle from a peer panel, rate-limited so we do not spam the cluster."""
+    st["obs_problem"] = True
+    if now - int(st.get("usb_req_ts") or 0) < NET_HEAL_USB_RETRY:
+        st["last_action"] = "USB wifi fault - plug cycle already requested"
+        _net_heal_state_save(st)
+        return
+    st["usb_req_ts"] = now
+    _self_rig_fault_set("usb_missing", now=now, stage="plug_cycle", reason=reason)
+    issued, desc = _heal_try_powercycle(reason, no_sreboot=True)
+    if issued:
+        st["last_action"] = "USB wifi fault - plug cycle requested: %s" % desc
+        record_metrics_event("danger", "Net-heal: " + st["last_action"])
+    else:
+        st["last_action"] = "USB wifi fault - plug cycle request failed: %s" % desc
+        record_metrics_event("warning", "Net-heal: " + st["last_action"])
+    _net_heal_state_save(st)
+
+
+def _net_heal_usb_layer(st, layer, devices, now):
+    """Handle a missing USB Wi-Fi dongle / missing netdev while the dongle is
+    still on the USB bus. Returns from net_heal_run_check."""
+    prev_layer = st.get("layer")
+    if st.get("state") != "broken" or prev_layer != layer or not st.get("broken_since"):
+        st["layer"] = layer
+        st["state"] = "broken"
+        st["broken_since"] = now
+        st["step"] = 0
+        st["step_ts"] = 0
+        st["obs_problem"] = True
+        msg = ("USB wifi dongle missing from the USB bus (cold plug needed)"
+               if layer == "usb-missing" else
+               "USB wifi dongle present on the bus but no wireless netdev")
+        st["last_action"] = msg
+        record_metrics_event("warning", "Net-heal: " + msg)
+        _self_rig_fault_set("usb_missing", now=now, stage="detecting", reason=msg)
+        _net_heal_state_save(st)
+        return
+    st["obs_problem"] = True
+    age = now - int(st.get("broken_since") or 0)
+    if layer == "usb-no-netdev":
+        # Dongle is on the bus: quick reset + driver reload first (~15-20 s).
+        if not st.get("usb_reset_ts"):
+            if age < NET_HEAL_USB_DELAY:
+                _net_heal_state_save(st)
+                return
+            ok, desc = _net_heal_usb_reset(st, devices)
+            st["usb_reset_ts"] = now
+            _self_rig_fault_set("usb_missing", now=now, stage="usb_reset",
+                                reason="USB dongle present without netdev")
+            st["last_action"] = "USB dongle present without netdev - reset: %s" % desc
+            record_metrics_event("warning", "Net-heal: " + st["last_action"])
+            _net_heal_state_save(st)
+            return
+        if now - int(st.get("usb_reset_ts") or 0) >= NET_HEAL_STEP_GAP:
+            _net_heal_usb_request_cycle(
+                st, "USB dongle present but netdev did not return after reset", now)
+            return
+        _net_heal_state_save(st)
+        return
+    # usb-missing: no amount of reboot helps (proven 18 h, 16 Dec) - request
+    # a cold plug cycle as soon as the short confirmation window passes.
+    if age >= NET_HEAL_USB_DELAY:
+        _net_heal_usb_request_cycle(
+            st, "USB wifi dongle missing from USB bus (cold plug needed)", now)
+        return
+    _net_heal_state_save(st)
+
+
 def net_heal_run_check():
     """One connectivity probe + (maybe) one recovery action."""
     st = _net_heal_state_load()
     now = int(time.time())
     st["last_check"] = now
     iface = _net_heal_wifi_iface()
+    usb_devices = _net_heal_usb_wifi_devices()
+    if iface:
+        st["usb_wifi_present"] = bool(usb_devices)
+        st["usb_devices"] = [os.path.basename(d.get("dev") or "") for d in usb_devices][:8]
     if not iface:
+        known_wifi = bool(usb_devices) or bool(st.get("usb_wifi_present")) or bool(st.get("driver"))
+        if known_wifi:
+            layer = "usb-no-netdev" if usb_devices else "usb-missing"
+            _net_heal_usb_layer(st, layer, usb_devices, now)
+            return
         st["obs_problem"] = False
         if st.get("state") != "n/a":
             st["state"] = "n/a"
@@ -4948,6 +5382,12 @@ def net_heal_run_check():
     layer = None
     cstate = _net_heal_carrier_state(iface)
     if cstate == "missing":
+        if usb_devices:
+            _net_heal_usb_layer(st, "usb-no-netdev", usb_devices, now)
+            return
+        if st.get("usb_wifi_present") or st.get("driver"):
+            _net_heal_usb_layer(st, "usb-missing", usb_devices, now)
+            return
         layer = "iface-missing"
     elif cstate == "down":
         layer = "iface-down"
@@ -6154,6 +6594,10 @@ def run_sync_cycle(triggered_by="auto"):
                     state.get("clusters", []), data.get("clusters", []), state.get("removed", []))
                 state["fan_votes"] = merge_fan_votes(
                     state.get("fan_votes"), data.get("fan_votes"))
+                state["power_votes"] = merge_power_votes(
+                    state.get("power_votes"), data.get("power_votes"))
+                state["pc_heartbeats"] = merge_pc_heartbeats(
+                    state.get("pc_heartbeats"), data.get("pc_heartbeats"))
                 if data.get("cluster_name") and not state.get("cluster_name"):
                     state["cluster_name"] = data["cluster_name"]
                 entry["online"] = True
@@ -6170,6 +6614,8 @@ def run_sync_cycle(triggered_by="auto"):
                       "jump_hosts": state.get("jump_hosts", []),
                       "clusters": state.get("clusters", []),
                       "fan_votes": state.get("fan_votes", {}),
+                      "power_votes": state.get("power_votes", {}),
+                      "pc_heartbeats": state.get("pc_heartbeats", {}),
                       "from_id": state["self_id"]},
                 timeout=45)
             if not push_ok and not entry.get("online"):
@@ -6202,6 +6648,10 @@ def run_sync_cycle(triggered_by="auto"):
                     fresh.get("clusters", []), state.get("clusters", []), state.get("removed", []))
                 state["fan_votes"] = merge_fan_votes(
                     fresh.get("fan_votes"), state.get("fan_votes"))
+                state["power_votes"] = merge_power_votes(
+                    fresh.get("power_votes"), state.get("power_votes"))
+                state["pc_heartbeats"] = merge_pc_heartbeats(
+                    fresh.get("pc_heartbeats"), state.get("pc_heartbeats"))
                 if fresh.get("sync_interval"):
                     state["sync_interval"] = fresh["sync_interval"]
         except Exception as e:
@@ -6313,7 +6763,15 @@ RIG_ENTRY_FIELDS = ["id", "name", "host_label", "is_self", "password", "accesses
                     "pc_request",
                     # expected GPU count for this rig (0 = unknown/auto-learn from clean nvidia-smi).
                     # Used by self-heal to detect GPU count deficit (cards missing at boot or fallen off bus).
-                    "expected_gpu_count"]
+                    "expected_gpu_count",
+                    # shared incident state: {since, kind, stage, attempts, next_retry_at,
+                    # expected_up_by, updated_at}. Written by the local healers (self fault) and by
+                    # the quorum powercycle worker (dark rig), synced across the farm so every
+                    # panel walks the same deadline ladder.
+                    "fault",
+                    # single in-flight powercycle job: {id, ts, actor, kind, state}.
+                    # Prevents two panels from running the off->on sequence for one rig.
+                    "pc_job"]
 ACCESS_ENTRY_FIELDS = ["id", "name", "type", "host", "port", "user", "auth", "password", "key_path",
                        "jump_id", "jump_host", "jump_port", "jump_user", "jump_auth", "jump_password", "jump_key_path"]
 
@@ -11166,21 +11624,26 @@ HA_CALL_TIMEOUT = 10        # services / states calls
 HA_PROBE_INTERVAL = 120     # worker re-probe of connection health
 HA_BOOT_DELAY = 420         # let the rig finish booting before acting
 
-HA_POWER_INTERVAL = 60      # powercycle worker poll
-HA_POWER_DOWN = 300         # rig fully unreachable this long -> plug cycle
-HA_POWER_DWELL = 30         # plug stays OFF this long (guaranteed power cycle)
-HA_PC_COOLDOWN = 2700       # after a plug cycle trust no "rig is down" observation
-                            # for this long: the reboot tail (netbird/wifi/sshd
-                            # re-establishing) looks exactly like a dead rig. RIG6
-                            # 22 Nov was healthy and mining while the farm cycled
-                            # its plug every ~15 min on such false positives.
-HA_POWER_GAP = 3600         # min time between plug cycles per rig
+HA_POWER_INTERVAL = 30      # powercycle worker poll (detection within 90-120 s)
+HA_POWER_DOWN = 90          # rig fully unreachable + quorum-confirmed this long -> plug cycle
+HA_POWER_DWELL = 30         # plug stays OFF this long (guaranteed power cycle; attempts 2->60, 3+->150)
+HA_PC_COOLDOWN = 240        # fallback boot-window when no per-rig boot history exists yet
+                            # (dynamic p90 boot time replaces the old 45-min blind cooldown)
+HA_PC_BOOT_WAIT = 240       # default expected boot time (power ON -> first khs)
+HA_PC_BOOT_WAIT_MIN = 120
+HA_PC_BOOT_WAIT_MAX = 300   # cap: after 4-5 min without telemetry the next attempt may run
+HA_POWER_GAP = 300          # min time between plug cycles per rig (below the boot window)
 HA_POWER_TCP_TIMEOUT = 3    # per-route reachability probe
-HA_PC_ESCALATED_DWELL = 150 # failed rigs get a LONG power cut (2.5 min)
+HA_PC_ESCALATED_DWELL = 150 # failed rigs get a LONG power cut (2.5 min; attempt 3+)
 HA_PC_ESCALATE_AFTER = 3    # cycle N in a row without recovery -> physical attention
-HA_PC_EXHAUSTED_GAP = 21600 # after "physical attention": retry only every 6 h
-HA_PC_LEADER_GRACE = 900    # if the elected panel is silent this long, the next one acts
+HA_PC_EXHAUSTED_GAP = 1800  # after "physical attention": retry every 30 min (not 6 h)
+HA_PC_LEADER_GRACE = 45     # missing leader heartbeat -> next panel takes over (2-3 missed ticks)
 HA_PC_TICK_WARN = 10        # tick slower than this -> write into the persistent log
+HA_PC_VOTE_TTL = 90         # a probe vote older than this stops counting in the quorum
+HA_PC_VOTE_FARM_MIN = 5     # 5+ rig farm -> 2 independent dead votes; smaller farm -> unanimity
+HA_PC_VOTE_REQUIRED_MAJOR = 2
+HA_PC_HEARTBEAT_TTL = 300   # heartbeat entries older than this are pruned on merge/load
+HA_PC_JOB_TTL = 300         # an in-flight pc_job blocks other actors for this long
 HA_PC_REQUEST_TTL = 900     # a self-powercycle request must be served by a peer within this
 HA_PC_OUR_OFF_TTL = 900     # a plug found OFF right after OUR OWN turn_off (panel restarted during
                             # the dwell) is our interrupted cycle -> restore power. Every other OFF
@@ -11769,6 +12232,62 @@ def merge_fan_votes(base_votes, incoming_votes, keep_secs=86400):
     return out
 
 
+def merge_power_votes(base_votes, incoming_votes, keep_secs=None):
+    """Newest direct-probe vote per (voter, target rig) wins.
+    Drop votes older than keep_secs so the map cannot grow forever."""
+    keep = int(keep_secs or HA_PC_VOTE_TTL * 4)
+    now = int(time.time())
+    out = {}
+    for src in (base_votes, incoming_votes):
+        if not isinstance(src, dict):
+            continue
+        for key, vote in src.items():
+            if not isinstance(vote, dict):
+                continue
+            try:
+                ts = int(vote.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not ts or (now - ts) > keep:
+                continue
+            prev = out.get(key)
+            if prev is None or ts >= int(prev.get("ts") or 0):
+                vote_id = str(vote.get("rig_id") or "")
+                voter = str(vote.get("voter") or key.split("|", 1)[0])
+                out[key] = {
+                    "ts": ts, "voter": voter,
+                    "voter_name": str(vote.get("voter_name") or voter),
+                    "rig_id": vote_id,
+                    "dead": bool(vote.get("dead")),
+                    "probe": str(vote.get("probe") or "direct"),
+                }
+    return out
+
+
+def merge_pc_heartbeats(base, incoming, keep_secs=None):
+    """Newest leader heartbeat per panel id wins; old entries are pruned."""
+    keep = int(keep_secs or HA_PC_HEARTBEAT_TTL * 4)
+    now = int(time.time())
+    out = {}
+    for src in (base, incoming):
+        if not isinstance(src, dict):
+            continue
+        for panel, hb in src.items():
+            if not isinstance(hb, dict):
+                continue
+            try:
+                ts = int(hb.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not ts or (now - ts) > keep:
+                continue
+            prev = out.get(panel)
+            if prev is None or ts >= int(prev.get("ts") or 0):
+                out[panel] = {"ts": ts, "id": str(hb.get("id") or panel),
+                              "name": str(hb.get("name") or "")}
+    return out
+
+
 def _ha_fan_stale_voters(votes, now):
     """Panels whose vote exists but is older than HA_FAN_VOTE_TTL yet was seen
     in the last 10 min - they went quiet recently (hung panel, reboot) and are
@@ -11970,6 +12489,152 @@ def _ha_powercycle_tick():
         _HA_PC_TICK_LOCK.release()
 
 
+def _rig_fault_set(rig, kind, now, **extra):
+    """Create/update the shared per-rig fault record (cluster state field)."""
+    f = rig.get("fault")
+    if not isinstance(f, dict) or f.get("kind") != kind:
+        f = {"since": int(now), "kind": kind, "stage": "detected",
+             "attempts": 0, "next_retry_at": 0, "expected_up_by": 0}
+    for k in ("stage", "attempts", "next_retry_at", "expected_up_by", "reason"):
+        if k in extra:
+            f[k] = extra[k]
+    f["updated_at"] = int(now)
+    rig["fault"] = f
+    rig["updated_at"] = int(now)
+    return f
+
+
+def _rig_fault_clear(rig, now=None):
+    """Clear the shared fault on real recovery; returns True when it changed."""
+    if not rig.get("fault"):
+        return False
+    rig["fault"] = None
+    rig["updated_at"] = int(now or time.time())
+    return True
+
+
+def _self_rig_fault_set(kind, **extra):
+    """Write a fault for THIS rig into cluster.json (local healers)."""
+    try:
+        state = load_cluster_state()
+        self_id = state.get("self_id")
+        now = int(extra.pop("now", time.time()))
+        for r in state.get("rigs", []):
+            if r.get("id") == self_id:
+                f = _rig_fault_set(r, kind, now, **extra)
+                save_cluster_state(state)
+                return f
+    except Exception as e:
+        logging.error("Self fault write failed: %s", e)
+    return None
+
+
+def _self_rig_fault_clear(kind=None):
+    """Clear THIS rig's shared fault (optionally only if it matches kind)."""
+    try:
+        state = load_cluster_state()
+        self_id = state.get("self_id")
+        for r in state.get("rigs", []):
+            if r.get("id") == self_id:
+                f = r.get("fault")
+                if isinstance(f, dict) and kind and f.get("kind") != kind:
+                    return False
+                if _rig_fault_clear(r):
+                    save_cluster_state(state)
+                    return True
+    except Exception as e:
+        logging.error("Self fault clear failed: %s", e)
+    return False
+
+
+def _ha_pc_self_name(state, self_id):
+    for r in state.get("rigs", []):
+        if r.get("id") == self_id:
+            return r.get("name") or ""
+    return ""
+
+
+def _ha_pc_publish_heartbeat(state, self_id, self_name, now):
+    hb = state.setdefault("pc_heartbeats", {})
+    hb[self_id] = {"ts": int(now), "id": self_id, "name": self_name or ""}
+
+
+def _ha_pc_record_vote(state, voter, voter_name, rig_id, dead, now, probe="direct"):
+    votes = state.setdefault("power_votes", {})
+    key = "%s|%s" % (voter, rig_id)
+    votes[key] = {"ts": int(now), "voter": voter, "voter_name": voter_name or voter,
+                  "rig_id": rig_id, "dead": bool(dead), "probe": probe}
+
+
+def _ha_pc_publish_probes(state, self_id, self_name, reach, now):
+    """Store THIS panel's direct probe result for every non-self rig."""
+    for rid, alive in reach.items():
+        if rid == self_id:
+            continue
+        _ha_pc_record_vote(state, self_id, self_name, rid, not alive, now,
+                           probe="tcp/ssh-direct")
+
+
+def _ha_pc_votes_for(state, target_id, now):
+    votes = state.get("power_votes") or {}
+    dead, alive = {}, {}
+    for key, v in votes.items():
+        if not isinstance(v, dict):
+            continue
+        if str(v.get("rig_id") or "") != str(target_id):
+            continue
+        try:
+            ts = int(v.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not ts or (now - ts) > HA_PC_VOTE_TTL:
+            continue
+        voter = str(v.get("voter") or key.split("|", 1)[0])
+        if voter == str(target_id):
+            continue
+        if v.get("dead"):
+            dead[voter] = dict(v)
+        else:
+            alive[voter] = dict(v)
+    return dead, alive
+
+
+def _ha_pc_quorum(state, target_id, now, panels):
+    """Independent direct-probe dead-vote quorum.
+
+    * 5+ rig farm: 2 independent dead votes (self + one peer).
+    * 2-3 rig farm: unanimity of the panels other than the target.
+    * The actor must see HA and at least one OTHER live peer besides itself
+      and the target (a panel whose Wi-Fi just dropped must not decide the
+      whole farm is dead).
+    Returns {passed, required, dead_votes, dead_voters, alive_voters, reason}.
+    """
+    self_id = state.get("self_id")
+    rig_ids = [r.get("id") for r in state.get("rigs", []) if r.get("id")]
+    total = len(rig_ids)
+    if total >= HA_PC_VOTE_FARM_MIN:
+        required = HA_PC_VOTE_REQUIRED_MAJOR
+    else:
+        # 2-3 rigs (and the unusual 4-rig farm): all panels apart from the target
+        required = max(1, total - 1)
+        if total >= 2:
+            required = max(required, 1)
+    dead, alive = _ha_pc_votes_for(state, target_id, now)
+    other_live = [p for p in panels if p and p not in (self_id, target_id)]
+    reason = ""
+    passed = True
+    if len(panels) < 2:
+        passed, reason = False, "no other live panel (local link outage?)"
+    elif not other_live:
+        passed, reason = False, "no other live peer besides self and target"
+    elif len(dead) < required:
+        passed = False
+        reason = "quorum %d/%d dead votes" % (len(dead), required)
+    return {"passed": passed, "required": required,
+            "dead_votes": len(dead), "dead_voters": sorted(dead),
+            "alive_voters": sorted(alive), "reason": reason}
+
+
 def _ha_pc_plug_gate(conf, state, rig, rec, st, now, name):
     """What does the smart plug's state mean for the powercycle automation?
 
@@ -12041,6 +12706,35 @@ def _ha_pc_plug_gate(conf, state, rig, rec, st, now, name):
     return "skip"
 
 
+def _ha_cycle_dwell(failed_before):
+    """Escalating OFF duration: 30 s -> 60 s -> 150 s (PSU drain on retries)."""
+    if failed_before <= 0:
+        return HA_POWER_DWELL
+    if failed_before == 1:
+        return max(HA_POWER_DWELL * 2, HA_POWER_DWELL)
+    return HA_PC_ESCALATED_DWELL
+
+
+def _ha_boot_wait_estimate(rec):
+    """Dynamic boot window for this rig: p90 of observed power-on -> first
+    khs recovery times, clamped to [HA_PC_BOOT_WAIT_MIN, HA_PC_BOOT_WAIT_MAX].
+    Falls back to HA_PC_BOOT_WAIT until enough history exists."""
+    times = []
+    for t in (rec.get("boot_times") or []):
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            continue
+        if 30 <= t <= 900:
+            times.append(t)
+    if not times:
+        return HA_PC_BOOT_WAIT
+    times.sort()
+    idx = max(0, min(len(times) - 1, int(0.9 * len(times)) - 1))
+    est = int(times[idx])
+    return max(HA_PC_BOOT_WAIT_MIN, min(HA_PC_BOOT_WAIT_MAX, est))
+
+
 def _ha_powercycle_tick_body(conf):
     state, cache = _ha_cluster_rigs()
     _ha_pull_layout(conf, state)   # rooms + plugs are pulled from Home Assistant
@@ -12048,8 +12742,9 @@ def _ha_powercycle_tick_body(conf):
     st = _ha_load_state()
     power = st.setdefault("power", {})
     now = time.time()
-    # One reachability probe per rig per tick (used both for the leader
-    # election and for down-window detection) - alive panels sorted by id.
+    self_name = _ha_pc_self_name(state, self_id)
+    # One direct reachability probe per rig per tick (used both for the leader
+    # election, the dead-vote quorum and down-window detection).
     reach = {}
     for rig in state.get("rigs", []):
         rid = rig.get("id")
@@ -12058,6 +12753,14 @@ def _ha_powercycle_tick_body(conf):
     panels = sorted(set([self_id] + [rid for rid, ok in reach.items() if ok]))
     leader = panels[0] if panels else self_id
     im_leader = (leader == self_id)
+    # Publish our heartbeat + direct-probe votes in the shared state.
+    state.setdefault("power_votes", {})
+    state.setdefault("pc_heartbeats", {})
+    _ha_pc_publish_heartbeat(state, self_id, self_name, now)
+    _ha_pc_publish_probes(state, self_id, self_name, reach, now)
+    # prune our old votes for targets that may no longer exist? keep TTL merge
+    _ha_pc_push_votes(state, {k: v for k, v in state.get("power_votes", {}).items()
+                              if isinstance(v, dict) and v.get("voter") == self_id})
     for rig in state.get("rigs", []):
         rid = rig.get("id")
         if not rid:
@@ -12099,12 +12802,14 @@ def _ha_powercycle_tick_body(conf):
             rec.pop("warned", None)
             rec.pop("attention_noted", None)
             rec["down_since"] = None
-            # A human just powered the rig: give it the same trust window as our
-            # own cycle (HA_PC_COOLDOWN) so a slow POST/GPU init is not cut short.
+            # A human just powered the rig: give it a dynamic boot window so a
+            # slow POST/GPU init is not cut short (was 45 min before 17 Dec).
             rec["last_cycle"] = int(now)
+            rec["post_cycle_until"] = int(now + _ha_boot_wait_estimate(rec))
             rec["last_result"] = "plug back ON (manual) - automation resumed"
             rig["pc_last_cycle"] = int(now)
             rig["pc_fail"] = 0
+            _rig_fault_clear(rig, now)
             rig["updated_at"] = int(now)
             try:
                 save_cluster_state(state)
@@ -12145,6 +12850,22 @@ def _ha_powercycle_tick_body(conf):
             alive = _ha_reachable(rig)
             reach[rid] = alive
         if alive:
+            # Boot-aware window: an alive rig after our own cycle ends the
+            # boot window and teaches us its real power-on -> reachable time.
+            if rec.get("post_cycle_until"):
+                last_cycle = float(rec.get("last_cycle") or 0)
+                if last_cycle:
+                    bt = now - last_cycle
+                    if 30 <= bt <= 900:
+                        hist = list(rec.get("boot_times") or [])[-9:]
+                        hist.append(int(bt))
+                        rec["boot_times"] = hist
+                rec.pop("post_cycle_until", None)
+            if _rig_fault_clear(rig, now):
+                try:
+                    save_cluster_state(state)
+                except Exception:
+                    pass
             if rec.get("down_since") or rec.get("warned"):
                 pc_fail = int(rig.get("pc_fail") or 0)
                 if rec.get("down_since"):
@@ -12177,17 +12898,28 @@ def _ha_powercycle_tick_body(conf):
                 _ha_save_state(st)
             continue
         if not rec.get("down_since"):
-            if now - float(rec.get("last_cycle") or 0) < HA_PC_COOLDOWN:
-                # Our own cycle just rebooted this rig: the reboot tail
-                # (netbird/wifi/sshd re-establishing) looks exactly like a dead
-                # rig. Never arm a new window from it - one false positive used
-                # to loop into re-cycling a healthy rig every ~15 min (RIG6).
-                rec["last_result"] = "post-cycle cooldown (%d s left)" % max(
-                    0, int(HA_PC_COOLDOWN - (now - float(rec.get("last_cycle") or 0))))
+            # Dynamic boot window after a plug cycle: p90 power-on -> recovery
+            # for this rig (default 4 min, capped at 5 min). AFTER it expires a
+            # still-dark rig can be cycled again immediately - no 45-min wait.
+            exp = float(rec.get("post_cycle_until") or 0)
+            if not exp:
+                last_c = float(rec.get("last_cycle") or 0)
+                if last_c and now - last_c < HA_PC_COOLDOWN:
+                    exp = last_c + HA_PC_COOLDOWN
+            if exp and now < exp:
+                rec["last_result"] = "post-cycle cooldown (boot window, %d s left)" % max(
+                    0, int(exp - now))
                 _ha_save_state(st)
                 continue
             rec["down_since"] = int(now)
             rec.pop("attention_noted", None)
+            if not isinstance(rig.get("fault"), dict) or \
+                    rig["fault"].get("kind") not in ("usb_missing", "xid79", "self_request"):
+                _rig_fault_set(rig, "dark", now, stage="confirming")
+            try:
+                save_cluster_state(state)
+            except Exception:
+                pass
             _ha_save_state(st)
             _ha_pc_log("down window armed for %s (first unreachable observation)" % name)
         if now - int(rec.get("down_since") or 0) < HA_POWER_DOWN:
@@ -12208,28 +12940,57 @@ def _ha_powercycle_tick_body(conf):
         if _ha_pc_plug_gate(conf, state, rig, rec, st, now, name) != "on":
             _ha_save_state(st)
             continue
-        # One actor at a time: the lowest-id ALIVE panel holds the right to
-        # cycle. A non-leader takes over only when the plug state has been
-        # untouched for HA_PC_LEADER_GRACE AND no panel has run a cycle for
-        # this rig recently (shared pc_last_cycle in the cluster state).
-        # Per-panel rate limits alone let every panel take its turn in
-        # sequence - RIG6 was plug-cycled every ~15 min that way on 22 Nov.
-        can_act = im_leader or (age >= HA_PC_LEADER_GRACE and leader in panels and
-                                now - float(rig.get("pc_last_cycle") or 0) >= HA_PC_LEADER_GRACE)
+        # Actor gate: read HA + see at least one other live peer + independent
+        # direct-probe dead votes (>=2 on a 5+ rig farm, unanimity on 2-3).
+        quorum = _ha_pc_quorum(state, rid, now, panels)
+        rec["quorum"] = quorum
+        if not quorum.get("passed"):
+            if isinstance(rig.get("fault"), dict):
+                rig["fault"]["stage"] = "confirming"
+                rig["fault"]["updated_at"] = int(now)
+                rig["updated_at"] = int(now)
+            rec["last_result"] = "waiting quorum: %s" % quorum.get("reason", "")
+            _ha_save_state(st)
+            continue
+        # One actor at a time: lowest-id live panel (leader). A non-leader takes
+        # over only when the leader heartbeat is silent for HA_PC_LEADER_GRACE
+        # (2-3 missed ticks) AND no panel has cycled this rig within that time.
+        hb = (state.get("pc_heartbeats") or {}).get(leader) or {}
+        hb_ts = int(hb.get("ts") or 0) if isinstance(hb, dict) else 0
+        if im_leader:
+            leader_age = 0
+        elif hb_ts:
+            leader_age = max(0, now - hb_ts)
+        else:
+            first = _HA_PC_LEADER_MISSING.setdefault(leader, now)
+            leader_age = max(0, now - first)
+        shared_last = max(float(rig.get("pc_last_cycle") or 0),
+                          float(rec.get("last_cycle") or 0))
+        can_act = im_leader or (leader_age >= HA_PC_LEADER_GRACE and
+                                now - shared_last >= HA_PC_LEADER_GRACE)
         if not can_act:
             rec["last_result"] = "peer-led: waiting for %s (leader)" % leader
             _ha_save_state(st)
             continue
+        # Single in-flight job guard (one job-id per rig).
+        job = rig.get("pc_job")
+        if isinstance(job, dict) and job.get("ts") and \
+                now - int(job.get("ts") or 0) < HA_PC_JOB_TTL and \
+                job.get("state") == "running" and job.get("actor") != self_id:
+            rec["last_result"] = "job %s held by %s" % (job.get("id"), job.get("actor"))
+            _ha_save_state(st)
+            continue
         # Reachability re-check immediately before the command (rig may have
-        # recovered during the 5 min window / the HA round trip)
+        # recovered during the down window / the HA round trip)
         if _ha_reachable(rig):
             rec["down_since"] = None
             rec["last_result"] = "recovered before cycle"
+            _rig_fault_clear(rig, now)
             _ha_save_state(st)
             logging.info(f"HA powercycle: rig '{name}' recovered before the plug cycle, aborted")
             continue
         failed_before = int(rig.get("pc_fail") or 0)
-        dwell = HA_PC_ESCALATED_DWELL if failed_before >= HA_PC_ESCALATE_AFTER else HA_POWER_DWELL
+        dwell = _ha_cycle_dwell(failed_before)
         fc = failed_before + 1
         record_metrics_event("danger",
             f"Rig {name} unreachable for {down_min} min - power cycle attempt {fc} via Home Assistant plug ({rig.get('ha_plug')})")
@@ -12239,6 +13000,10 @@ def _ha_powercycle_tick_body(conf):
         rec["our_off_at"] = int(now)   # proof the next OFF state is OURS
         rig["pc_last_cycle"] = int(now)
         rig["pc_off_at"] = int(now)
+        rig["pc_job"] = {"id": uuid.uuid4().hex[:12], "ts": int(now),
+                         "actor": self_id, "kind": "dark", "state": "running"}
+        _rig_fault_set(rig, (rig.get("fault") or {}).get("kind") or "dark", now,
+                       stage="plug_cycle", attempts=fc)
         rig["updated_at"] = int(now)
         try:
             save_cluster_state(state)
@@ -12249,6 +13014,7 @@ def _ha_powercycle_tick_body(conf):
         ok_off, err_off = _ha_service(conf, "turn_off", rig.get("ha_plug"))
         if not ok_off:
             rec["last_result"] = "failed to turn plug off (%s)" % err_off
+            rig["pc_job"] = None
             record_metrics_event("danger", f"HA powercycle {name}: turn OFF failed ({err_off})")
             _ha_save_state(st)
             continue
@@ -12263,6 +13029,14 @@ def _ha_powercycle_tick_body(conf):
         if ok_on:
             rec.pop("our_off_at", None)
             rig["pc_off_at"] = None
+            boot_wait = _ha_boot_wait_estimate(rec)
+            rec["post_cycle_until"] = int(now + dwell + boot_wait)
+            _rig_fault_set(rig, (rig.get("fault") or {}).get("kind") or "dark", now,
+                           stage="plug_cycle_done", attempts=fc,
+                           expected_up_by=int(now + dwell + boot_wait),
+                           next_retry_at=int(now + dwell + boot_wait))
+            rig["pc_job"] = {"id": (rig.get("pc_job") or {}).get("id", uuid.uuid4().hex[:12]),
+                             "ts": int(now), "actor": self_id, "kind": "dark", "state": "done"}
             rig["updated_at"] = int(now)
             try:
                 save_cluster_state(state)
@@ -12280,8 +13054,8 @@ def _ha_powercycle_tick_body(conf):
                     record_metrics_event("danger",
                         "HA powercycle %s: %d plug cycle(s) in a row did not bring the rig back"
                         " - PHYSICAL ATTENTION REQUIRED (check the machine is wired to the plug"
-                        " / PSU / POST). Retrying every %d h."
-                        % (name, fc, HA_PC_EXHAUSTED_GAP // 3600))
+                        " / PSU / POST). Retrying every %d min."
+                        % (name, fc, HA_PC_EXHAUSTED_GAP // 60))
                     _ha_pc_log("%s PHYSICAL ATTENTION REQUIRED after %d failed cycles" % (name, fc))
             rec["last_result"] = "power cycled (off %ds -> on)" % dwell
             rec["down_since"] = None
@@ -12290,9 +13064,16 @@ def _ha_powercycle_tick_body(conf):
                 f"HA powercycle {name}: plug off for {dwell}s (attempt {fc}) -> on. Rig should boot in 1-3 min.")
         else:
             rec["last_result"] = "plug off ok, turn ON failed (%s)" % err_on
+            rig["pc_job"] = None
             record_metrics_event("danger",
                 f"HA powercycle {name}: plug was turned OFF but turn ON failed ({err_on}) - CHECK THE PLUG IN HA")
         _ha_save_state(st)
+    # Persist heartbeat/vote/fault updates from this tick (branches above only
+    # save when they act; quorum/leader state must survive restarts too).
+    try:
+        save_cluster_state(state)
+    except Exception:
+        pass
 
 def _ha_fan_power_state_for_entity(conf, entity_id):
     if not conf.get("fan_power_entity") and not entity_id:
@@ -12762,6 +13543,8 @@ def _ha_public_full():
             "power_result": rec.get("last_result") or "",
             # True while a human has the plug switched off: automation is paused
             "manual_off": bool(rec.get("manual_off")),
+            "fault": r.get("fault") or None,
+            "quorum": rec.get("quorum") or None,
             "online": bool(cache.get("rigs", {}).get(r.get("id"), {}).get("online")) if not r["id"] == state["self_id"] else True,
         })
     pub["rigs"] = rigs
@@ -12926,6 +13709,59 @@ def api_ha_fanvote():
     return jsonify({"success": bool(saved), "changed": True})
 
 
+@app.route('/api/ha/pcvote', methods=['POST'])
+def api_ha_pcvote():
+    """Peer fast lane for powercycle quorum state: direct-probe votes,
+    leader heartbeats and self-powercycle requests. Merged/persisted
+    immediately so the next powercycle tick sees a peer's request/vote without
+    waiting for the periodic cluster sync."""
+    data = request.get_json(silent=True) or {}
+    state = load_cluster_state()
+    _CURRENT_SELF_ID["value"] = state["self_id"]
+    changed = False
+    votes = data.get("votes")
+    if isinstance(votes, dict):
+        merged = merge_power_votes(state.get("power_votes"), votes)
+        if merged != state.get("power_votes"):
+            state["power_votes"] = merged
+            changed = True
+    hbs = data.get("heartbeats")
+    if isinstance(hbs, dict):
+        merged = merge_pc_heartbeats(state.get("pc_heartbeats"), hbs)
+        if merged != state.get("pc_heartbeats"):
+            state["pc_heartbeats"] = merged
+            changed = True
+    requests = data.get("requests")
+    if isinstance(requests, dict):
+        for rid, req in requests.items():
+            if not isinstance(req, dict):
+                continue
+            try:
+                rts = int(req.get("ts") or 0)
+            except (TypeError, ValueError):
+                continue
+            if not rts:
+                continue
+            rig = _find_rig(state, str(rid))
+            if rig is None or rig.get("id") == state.get("self_id"):
+                continue
+            cur = _ha_pc_request_ts(rig)
+            if rts >= cur:
+                clean_req = {"ts": rts,
+                             "action": str(req.get("action") or "plug_cycle"),
+                             "reason": str(req.get("reason") or "")[:200]}
+                now_ts = int(time.time())
+                rig["pc_request"] = clean_req
+                _rig_fault_set(rig, "self_request", now_ts, stage="requested",
+                               reason=clean_req["reason"])
+                rig["updated_at"] = now_ts
+                changed = True
+    if not changed:
+        return jsonify({"success": True, "changed": False})
+    saved = save_cluster_state(state)
+    return jsonify({"success": bool(saved), "changed": True})
+
+
 @app.route('/api/ha/enabled', methods=['POST'])
 def api_ha_enabled():
     """Per-rig auto-powercycle switch only. Rooms and plugs are pulled from
@@ -13065,6 +13901,7 @@ def _rig_view(rig, state, cache):
         "is_self": is_self,
         "location": rig.get("location", ""),
         "ha_plug": rig.get("ha_plug", ""),
+        "fault": rig.get("fault") or None,
         "accesses": [clean_access_entry(a) for a in rig.get("accesses", [])],
         "updated_at": rig.get("updated_at", 0),
         "online": bool(entry.get("online")) if rig.get("id") != state["self_id"] else True,
@@ -13693,7 +14530,9 @@ def api_cluster_state():
         "removed": state.get("removed", []),
         "jump_hosts": state.get("jump_hosts", []),
         "clusters": state.get("clusters", []),
-        "fan_votes": state.get("fan_votes", {})
+        "fan_votes": state.get("fan_votes", {}),
+        "power_votes": state.get("power_votes", {}),
+        "pc_heartbeats": state.get("pc_heartbeats", {})
     })
 
 @app.route('/api/cluster/sync', methods=['POST'])
@@ -13710,6 +14549,8 @@ def api_cluster_sync_push():
     state["jump_hosts"] = merge_jump_hosts(state.get("jump_hosts", []), data.get("jump_hosts"))
     state["clusters"] = merge_clusters(state.get("clusters", []), data.get("clusters", []), state.get("removed", []))
     state["fan_votes"] = merge_fan_votes(state.get("fan_votes"), data.get("fan_votes"))
+    state["power_votes"] = merge_power_votes(state.get("power_votes"), data.get("power_votes"))
+    state["pc_heartbeats"] = merge_pc_heartbeats(state.get("pc_heartbeats"), data.get("pc_heartbeats"))
     if data.get("cluster_name") and not state.get("cluster_name"):
         state["cluster_name"] = str(data["cluster_name"])
     saved = save_cluster_state(state)

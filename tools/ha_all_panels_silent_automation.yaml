@@ -1,0 +1,49 @@
+# Home Assistant (Dell) — «все панели молчат» — последний свидетель.
+# Никакого нового сервиса: скрипт tools/ha_all_panels_silent.py вызывается
+# из HA shell_command (или cron/systemd timer на Dell) каждые 5 минут.
+#
+# Установка на Dell:
+#   1. Скопировать tools/ha_all_panels_silent.py в /config/scripts/ (на Dell это
+#      /opt/homeassistant/config/scripts/ha_all_panels_silent.py), chmod +x.
+#   2. В configuration.yaml добавить shell_command и automation ниже,
+#      подставив свой long-lived token (или передать его через env в обёртке).
+#   3. Перезагрузить HA (Настройки → Система → Перезапустить).
+#
+# Логика скрипта: опрашивает панели напрямую (любой HTTP-ответ, включая 401,
+# = панель жива). Если все молчат >= --silent-minutes:
+#   • роутер/интернет недоступны → только persistent_notification (плюс
+#     notify-service, если задан), розетки НЕ трогаются;
+#   • сеть жива → алерт + индивидуальный цикл ТОЛЬКО для розеток с ватт-метрией
+#     (потребление > --min-power Вт при ON), с rate-limit на риг; остальные
+#     только попадают в отчёт (никакого массового цикления).
+
+shell_command:
+  all_panels_silent_watch: >
+    python3 /config/scripts/ha_all_panels_silent.py
+    --ha-url http://127.0.0.1:8123
+    --ha-token REPLACE_WITH_LONG_LIVED_TOKEN
+    --rig RIG1=http://192.168.1.101:1337
+    --rig RIG2=http://192.168.1.102:1337
+    --rig RIG3=http://192.168.1.103:1337
+    --rig RIG4=http://192.168.1.104:1337
+    --rig RIG5=http://192.168.1.105:1337
+    --rig RIG6=http://192.168.1.106:1337
+    --rig RIG7=http://192.168.1.118:1337
+    --rig RIG8=http://192.168.1.119:1337
+    --rig RIG9=http://192.168.1.109:1337
+    --router-ping 192.168.1.1
+    --inet 1.1.1.1:443
+    --silent-minutes 15
+    --state-file /config/all_panels_silent_state.json
+    # --plug RIG2=switch.sonoff_... --power-sensor RIG2=sensor....
+    # --notify-service notify.mobile_app_...
+
+automation:
+  - alias: "Farm - all panels silent witness"
+    id: farm_all_panels_silent_witness
+    trigger:
+      - platform: time_pattern
+        minutes: "/5"
+    action:
+      - service: shell_command.all_panels_silent_watch
+    mode: single
