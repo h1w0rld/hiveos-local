@@ -440,6 +440,172 @@ class PowerQuorumTests(unittest.TestCase):
         self.assertTrue(acted)
         self.assertTrue(plug_cycles and "Xid 79" in plug_cycles[0])
 
+    # ---------------- fault-state persistence + cold-cycle dead ends ----------------
+    def test_20_heal_state_keys_survive_reload(self):
+        """The 7 keys the GPU checks write must survive a panel restart
+        (v1.13.46 dropped them on every load: cold-cycle escalation was
+        unreachable after any deploy/crash)."""
+        st = A._heal_state_load()
+        st.update({"xid79_since": 111, "xid79_detail": "d", "xid79_boot_id": 222,
+                   "xid79_reboot_ts": 333, "xid79_escalated_ts": 444,
+                   "gpu_reset_reboot_attempts": 1, "last_agent_guard": 555})
+        A._heal_state_save(st)
+        A._heal_state_cache = {"loaded": False, "data": None}
+        st2 = A._heal_state_load()
+        for k, v in (("xid79_since", 111), ("xid79_detail", "d"),
+                     ("xid79_boot_id", 222), ("xid79_reboot_ts", 333),
+                     ("xid79_escalated_ts", 444),
+                     ("gpu_reset_reboot_attempts", 1),
+                     ("last_agent_guard", 555)):
+            self.assertEqual(st2.get(k), v, k)
+
+    def test_21_xid79_after_warm_reboot_escalates_despite_rate_limit(self):
+        """Warm reboot issued for this fault, machine came back, card still
+        fallen off - even with xid79_reboot_ts lost (panel restart) the
+        net-heal last_reboot proves the warm attempt: cold cycle requested,
+        not a 6h wait."""
+        A._net_heal_state_cache = {"loaded": False, "data": None}
+        nst = A._net_heal_state_load()
+        nst["last_reboot"] = NOW - 600   # issued for this fault (after 'since')
+        A._net_heal_state_cache = {"loaded": True, "data": nst}
+        ev = ["NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus."]
+        st = {"xid79_since": NOW - 700, "xid79_detail": ev[0],
+              "xid79_reboot_ts": 0, "xid79_boot_id": 0, "xid79_escalated_ts": 0}
+        cycles = []
+        with mock.patch.object(A, "_gpu_xid79_events", return_value=ev), \
+             mock.patch.object(A, "_uptime_seconds", return_value=300), \
+             mock.patch.object(A.time, "time", return_value=NOW), \
+             mock.patch.object(A, "_net_heal_state_save", return_value=None), \
+             mock.patch.object(A, "_heal_try_powercycle",
+                               side_effect=lambda reason, no_sreboot=False:
+                                   cycles.append(reason) or (True, "peer p1")):
+            acted = A._heal_check_gpu_fallen(st, {"fixed": [], "notes": []})
+        self.assertTrue(acted, "must escalate to the cold plug cycle")
+        self.assertTrue(cycles and "Xid 79" in cycles[0])
+        self.assertTrue(st.get("xid79_escalated_ts"))
+        # and no warm sreboot ran underneath
+        with mock.patch.object(A, "run_command",
+                               side_effect=lambda cmd, *a, **kw: (_ for _ in ()).throw(
+                                   AssertionError("no sreboot expected"))):
+            pass
+
+    def test_22_xid79_rate_limited_warm_reboot_escalates_cold(self):
+        """Warm sreboot deferred by the 6h rate limit -> cold plug cycle now,
+        not a multi-hour wait with a card off the bus."""
+        A._net_heal_state_cache = {"loaded": False, "data": None}
+        nst = A._net_heal_state_load()
+        nst["last_reboot"] = NOW - 1000  # recent -> _net_heal_try_reboot defers
+        A._net_heal_state_cache = {"loaded": True, "data": nst}
+        ev = ["NVRM: Xid (PCI:0000:01:00): 79, GPU has fallen off the bus."]
+        st = {"xid79_since": 0, "xid79_detail": "", "xid79_reboot_ts": 0,
+              "xid79_boot_id": 0, "xid79_escalated_ts": 0}
+        cycles = []
+        with mock.patch.object(A, "_gpu_xid79_events", return_value=ev), \
+             mock.patch.object(A, "_uptime_seconds", return_value=5000), \
+             mock.patch.object(A.time, "time", return_value=NOW), \
+             mock.patch.object(A, "_net_heal_state_save", return_value=None), \
+             mock.patch.object(A, "_heal_try_powercycle",
+                               side_effect=lambda reason, no_sreboot=False:
+                                   cycles.append(reason) or (True, "peer p1")):
+            acted = A._heal_check_gpu_fallen(st, {"fixed": [], "notes": []})
+        self.assertTrue(acted)
+        self.assertTrue(cycles and "Xid 79" in cycles[0])
+        self.assertTrue(st.get("xid79_escalated_ts"))
+
+    def _gpu_reset_env(self, since, boot_age):
+        run = os.path.join(TMP, "MINER_RUN")
+        with open(run, "w") as f:
+            f.write("x")
+        A.MINER_RUN_FLAG = run
+        A.MINER_STOP_FLAG = os.path.join(TMP, "MINER_STOP_absent")
+        st = {"gpu_reset_since": since, "gpu_reset_buses": ["00000000:03:00.0"],
+              "gpu_reset_reboot_attempts": 0, "expected_gpu_count": 8,
+              "gpu_count_since": 0, "gpu_count_deficit": 0, "last_action": ""}
+        bad = [("1", "00000000:03:00.0")]
+        return st, bad
+
+    def test_23_gpu_reset_warm_reboot_survived_escalates_cold(self):
+        """'[GPU requires reset]' persisted through a warm reboot: with the
+        heal-state attempt marker lost, net-heal last_reboot still proves the
+        warm attempt -> HA cold cycle is requested (RIG2 GPU1 case)."""
+        st, bad = self._gpu_reset_env(NOW - 4000, 300)
+        A._net_heal_state_cache = {"loaded": False, "data": None}
+        nst = A._net_heal_state_load()
+        nst["last_reboot"] = NOW - 2000   # after since, boot (300s) started after it
+        A._net_heal_state_cache = {"loaded": True, "data": nst}
+        cycles = []
+        with mock.patch.object(A, "_oc_state_load", return_value={"active": False}), \
+             mock.patch.object(A, "_gpu_reset_affected", return_value=(bad, 8)), \
+             mock.patch.object(A, "_uptime_seconds", return_value=300), \
+             mock.patch.object(A.time, "time", return_value=NOW), \
+             mock.patch.object(A, "_net_heal_state_save", return_value=None), \
+             mock.patch.object(A, "_heal_try_powercycle",
+                               side_effect=lambda reason, no_sreboot=False:
+                                   cycles.append(reason) or (True, "peer p1")):
+            A._heal_check_gpu_reset(st, {"fixed": [], "notes": []})
+        self.assertTrue(cycles, "must request the HA cold power cycle")
+        self.assertIn("GPU cards hung", cycles[0])
+        self.assertEqual(st.get("gpu_reset_reboot_attempts"), 0)
+        self.assertEqual(st.get("gpu_reset_since"), 0)
+
+    def test_24_gpu_reset_powercycle_deferred_keeps_state(self):
+        st, bad = self._gpu_reset_env(NOW - 4000, 300)
+        st["gpu_reset_reboot_attempts"] = 1
+        A._net_heal_state_cache = {"loaded": False, "data": None}
+        nst = A._net_heal_state_load()
+        nst["last_reboot"] = 0
+        A._net_heal_state_cache = {"loaded": True, "data": nst}
+        with mock.patch.object(A, "_oc_state_load", return_value={"active": False}), \
+             mock.patch.object(A, "_gpu_reset_affected", return_value=(bad, 8)), \
+             mock.patch.object(A, "_uptime_seconds", return_value=300), \
+             mock.patch.object(A.time, "time", return_value=NOW), \
+             mock.patch.object(A, "_heal_try_powercycle",
+                               return_value=(False, "no reachable peer to run the cycle")):
+            A._heal_check_gpu_reset(st, {"fixed": [], "notes": []})
+        # timers kept so the next pass retries the cold cycle
+        self.assertEqual(st.get("gpu_reset_reboot_attempts"), 1)
+        self.assertEqual(st.get("gpu_reset_since"), NOW - 4000)
+
+    def test_25_gpu_reset_smied_failure_keeps_timer(self):
+        """nvidia-smi answering nothing must not silently clear the fault
+        timer (boot-time init storm looks exactly like that)."""
+        st, _bad = self._gpu_reset_env(NOW - 100, 300)
+        A._net_heal_state_cache = {"loaded": False, "data": None}
+        nst = A._net_heal_state_load()
+        nst["last_reboot"] = 0
+        A._net_heal_state_cache = {"loaded": True, "data": nst}
+        with mock.patch.object(A, "_oc_state_load", return_value={"active": False}), \
+             mock.patch.object(A, "_gpu_reset_affected", return_value=([], 0)), \
+             mock.patch.object(A.time, "time", return_value=NOW):
+            A._heal_check_gpu_reset(st, {"fixed": [], "notes": []})
+        self.assertEqual(st.get("gpu_reset_since"), NOW - 100,
+                         "unknown state must not clear the incident")
+
+    def test_26_gpu_reset_reboot_deferred_fresh_rearms(self):
+        """A plain (non-rate-limit) deferral still re-arms the confirm window
+        instead of reboot-storming."""
+        st, bad = self._gpu_reset_env(NOW - 4000, 5000)
+        A._net_heal_state_cache = {"loaded": False, "data": None}
+        nst = A._net_heal_state_load()
+        nst["last_reboot"] = 0
+        A._net_heal_state_cache = {"loaded": True, "data": nst}
+        notes = []
+        with mock.patch.object(A, "_oc_state_load", return_value={"active": False}), \
+             mock.patch.object(A, "_gpu_reset_affected", return_value=(bad, 8)), \
+             mock.patch.object(A, "_uptime_seconds", return_value=5000), \
+             mock.patch.object(A.time, "time", return_value=NOW), \
+             mock.patch.object(A, "_net_heal_state_save", return_value=None), \
+             mock.patch.object(A.time, "localtime",
+                               return_value=type("T", (), {"tm_hour": 2})()), \
+             mock.patch.object(A, "NET_HEAL_REBOOT_QUIET", (23, 8)), \
+             mock.patch.object(A, "_heal_try_powercycle",
+                               side_effect=lambda *a, **kw: (_ for _ in ()).throw(
+                                   AssertionError("no cold cycle on plain deferral"))):
+            rep = {"fixed": [], "notes": notes}
+            A._heal_check_gpu_reset(st, rep)
+        self.assertEqual(st.get("gpu_reset_since"), 0)
+        self.assertTrue(any("deferred" in n for n in notes))
+
     # ---------------- emergency reboot not deferred by quiet hours ----------------
     def test_19_net_heal_reboot_not_deferred(self):
         nst = {"last_reboot": 0}

@@ -2729,6 +2729,16 @@ def _heal_state_load():
               "expected_gpu_count": 0, "gpu_count_since": 0, "gpu_count_deficit": 0,
               "pool_state": "ok", "pool_primary": "", "pool_active": "",
               "pool_probe_ts": 0, "pool_failback_ok": 0, "pool_last_switch": 0,
+              # Xid 79 / fallen-off-bus timers: the merge below must see every
+              # key the GPU checks write, otherwise a panel restart (deploy /
+              # crash) forgets that a warm reboot was already issued for the
+              # fault and the cold plug cycle can NEVER trigger (RIG2 GPU1
+              # sat in '[GPU requires reset]' for days with 21 Dec 2026).
+              "xid79_since": 0, "xid79_detail": "", "xid79_boot_id": 0,
+              "xid79_reboot_ts": 0, "xid79_escalated_ts": 0,
+              # '[GPU requires reset]' software-reboot attempt counter
+              "gpu_reset_reboot_attempts": 0,
+              "last_agent_guard": 0,
               # Zero-hash timers (fast guard + zombie heal): the merge above only
               # copies keys present in this default dict, so these MUST be
               # listed here - otherwise the zero confirmation resets on every
@@ -2739,9 +2749,11 @@ def _heal_state_load():
             with open(HEAL_STATE_PATH, 'r') as f:
                 disk = json.load(f)
             if isinstance(disk, dict):
-                for k in st:
-                    if k in disk:
-                        st[k] = disk[k]
+                # Adopt EVERY persisted key (not only the defaults): a new
+                # heal check writing a fresh timer key must survive panel
+                # restarts even before its default lands here.
+                for k in disk:
+                    st[k] = disk[k]
         except Exception:
             pass
         _heal_state_cache["data"] = st
@@ -3359,6 +3371,26 @@ def _gpu_reset_affected():
     return bad, gpu_count
 
 
+def _warm_reboot_done_for(since_ts):
+    """True when a software reboot was issued at/after the fault was first seen
+    AND the machine actually came back up (current boot started after that
+    reboot): the fault survived the warm reboot. Reads the net-heal store,
+    whose `last_reboot` survives panel restarts - the heal state's own attempt
+    markers used to be dropped on every panel restart (deploy / crash), which
+    is how a '[GPU requires reset]' card could sit unrecovered for days."""
+    try:
+        nst = _net_heal_state_load()
+    except Exception:
+        return False
+    last_reboot = int(nst.get("last_reboot") or 0)
+    if not last_reboot or last_reboot < int(since_ts or 0) - 5:
+        return False
+    try:
+        return int(time.time() - _uptime_seconds()) > last_reboot + 5
+    except Exception:
+        return False
+
+
 def _heal_check_gpu_reset(st, report):
     """Reboot the machine when cards are marked '[GPU requires reset]' OR
     when GPU count drops below the expected count (cards failed to initialize
@@ -3445,7 +3477,10 @@ def _heal_check_gpu_reset(st, report):
 
     # --- Original "GPU requires reset" detection ---
     if not bad:
-        if st.get("gpu_reset_since"):
+        # nvidia-smi failure (code != 0 -> gpu_count == 0) returns no rows but
+        # proves nothing: keep the timer instead of silently clearing the
+        # incident (a boot-time GPU init storm looks exactly like this).
+        if st.get("gpu_reset_since") and gpu_count > 0:
             st["gpu_reset_since"] = 0
             st["gpu_reset_buses"] = []
             st["gpu_reset_reboot_attempts"] = 0
@@ -3466,33 +3501,47 @@ def _heal_check_gpu_reset(st, report):
     # the state will persist (gpu_reset_since NOT cleared) and next check
     # will immediately escalate to HA power cycle because waited >> CONFIRM.
     reboot_attempts = int(st.get("gpu_reset_reboot_attempts") or 0)
-    if reboot_attempts == 0:
+    warm_done = reboot_attempts != 0 or _warm_reboot_done_for(since)
+    if not warm_done:
         nst = _net_heal_state_load()
         issued, desc = _net_heal_try_reboot(nst, "GPU cards hung (%s) - software reboot attempt 1" % ", ".join(buses))
         _net_heal_state_save(nst)
         if issued:
-            # Reboot actually issued - next check after reboot will escalate
-            st["gpu_reset_reboot_attempts"] = 1
+            # Reboot actually issued - next check after reboot will escalate.
             # Do NOT clear gpu_reset_since / gpu_reset_buses - keep original
             # timestamp so next check after reboot sees waited >> CONFIRM and escalates.
+            st["gpu_reset_reboot_attempts"] = 1
         else:
-            # Reboot deferred (quiet hours, rate limit) - clear timer to re-arm
+            if "rate limit" in desc and _warm_reboot_done_for(since):
+                # A warm reboot was already issued for THIS fault and the
+                # machine came back with the same marker: a warm reboot cannot
+                # fix this card - go straight to the cold plug cycle instead
+                # of waiting out the rate-limit window.
+                warm_done = True
+            else:
+                # Reboot deferred (quiet hours / other rate limit) - clear
+                # timer to re-arm
+                st["gpu_reset_since"] = 0
+                st["gpu_reset_buses"] = []
+                st["gpu_reset_reboot_attempts"] = 0
+                report["notes"].append("GPU reset reboot deferred (%s)" % desc)
+                return
+    if warm_done:
+        # Already tried a software reboot (or it is proven not to help):
+        # escalate to the HA cold power cycle.
+        issued, desc = _heal_try_powercycle("GPU cards hung (%s) - HA power cycle after failed software reboot" % ", ".join(buses))
+        if issued:
+            st["gpu_reset_reboot_attempts"] = 0
             st["gpu_reset_since"] = 0
             st["gpu_reset_buses"] = []
-            st["gpu_reset_reboot_attempts"] = 0
-    else:
-        # Already tried software reboot, escalate to HA power cycle
-        issued, desc = _heal_try_powercycle("GPU cards hung (%s) - HA power cycle after failed software reboot" % ", ".join(buses))
-        st["gpu_reset_reboot_attempts"] = 0
-        st["gpu_reset_since"] = 0
-        st["gpu_reset_buses"] = []
-    if issued:
-        st["last_action"] = "GPU cards hung - %s" % desc
-        report["fixed"].append(st["last_action"])
-        logging.warning("Self-heal: %s", st["last_action"])
-        record_metrics_event("danger", "Self-heal: " + st["last_action"])
-    else:
-        report["notes"].append("GPU reset reboot deferred (%s)" % desc)
+        else:
+            # keep the timers: the next pass retries the cold cycle
+            report["notes"].append("GPU reset power cycle deferred (%s)" % desc)
+            return
+    st["last_action"] = "GPU cards hung - %s" % desc
+    report["fixed"].append(st["last_action"])
+    logging.warning("Self-heal: %s", st["last_action"])
+    record_metrics_event("danger", "Self-heal: " + st["last_action"])
 
 
 def _gpu_xid79_events():
@@ -3541,13 +3590,28 @@ def _heal_check_gpu_fallen(st, report=None, fast=False):
     prev_boot = int(st.get("xid79_boot_id") or 0)
     prev_reboot = int(st.get("xid79_reboot_ts") or 0)
     last_escalated = int(st.get("xid79_escalated_ts") or 0)
+    since = int(st.get("xid79_since") or now)
+    nst = _net_heal_state_load()
+    last_reboot = int(nst.get("last_reboot") or 0)
+    # Was a warm reboot already issued for THIS fault and did the machine come
+    # back with the card still fallen off? prev_reboot lives in the heal state
+    # (lost on every panel restart); last_reboot lives in the net-heal store
+    # and survives - with it the cold plug cycle works even after a deploy
+    # wiped the xid79 markers mid-incident.
+    warm_done = (
+        (prev_reboot and prev_reboot >= since - 5) or
+        (last_reboot and last_reboot >= since - 5 and boot_started > last_reboot + 5))
     if prev_boot != boot_started:
         st["xid79_boot_id"] = boot_started
-        # A fresh boot after our sreboot still shows Xid 79 -> escalate cold.
-        if prev_reboot and boot_started > prev_reboot + 5 and now - last_escalated > 1800:
+    if warm_done and now - last_escalated > 1800:
+        # Give the post-reboot boot a couple of minutes to settle before
+        # escalating; same boot: a warm sreboot issued >3 min ago that never
+        # fired escalates too.
+        if (last_reboot and boot_started > last_reboot + 5) or \
+                (prev_reboot and now - prev_reboot > 180):
             return _heal_xid79_escalate(st, report, now, detail)
+        return False
     if not prev_reboot:
-        nst = _net_heal_state_load()
         issued, desc = _net_heal_try_reboot(
             nst, "GPU Xid 79 / fallen off the bus: %s" % detail)
         _net_heal_state_save(nst)
@@ -3563,12 +3627,18 @@ def _heal_check_gpu_fallen(st, report=None, fast=False):
             except Exception:
                 pass
             return True
+        if "rate limit" in desc and now - last_escalated > 1800:
+            # The warm sreboot is rate-limited (e.g. the 6h NET_HEAL_REBOOT_GAP
+            # after an unrelated network reboot): do NOT keep the card fallen
+            # off for hours - request the cold plug cycle now (the escalation
+            # cooldown above paces it).
+            return _heal_xid79_escalate(st, report, now, detail)
         if report is not None:
             report["notes"].append("GPU Xid 79 reboot deferred (%s)" % desc)
         return False
     # Same boot and reboot did not happen in 3 min -> escalate; or new boot
     # handled above already.
-    if int(st.get("xid79_boot_id") or 0) == boot_started and \
+    if prev_boot == boot_started and \
             now - prev_reboot > 180 and now - last_escalated > 1800:
         return _heal_xid79_escalate(st, report, now, detail)
     return False
