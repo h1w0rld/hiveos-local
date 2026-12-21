@@ -606,6 +606,25 @@ class PowerQuorumTests(unittest.TestCase):
         self.assertEqual(st.get("gpu_reset_since"), 0)
         self.assertTrue(any("deferred" in n for n in notes))
 
+    def test_27_net_and_oc_state_loaders_adopt_unknown_keys(self):
+        """Same class as test_20: a fresh key written by a newer panel must
+        survive a restart on an older default dict for net-heal and OC state."""
+        with open(A.NET_HEAL_STATE_PATH, "w") as f:
+            json.dump({"saved_at": 100, "last_reboot": 7, "future_key": "x"}, f)
+        A._net_heal_state_cache = {"loaded": False, "data": None}
+        nst = A._net_heal_state_load()
+        self.assertEqual(nst.get("last_reboot"), 7)
+        self.assertEqual(nst.get("future_key"), "x")
+        oc_path = os.path.join(TMP, "oc_recovery.json")
+        with open(oc_path, "w") as f:
+            json.dump({"active": True, "future_oc_key": [1, 2]}, f)
+        A._oc_state_cache = {"loaded": False, "data": None}
+        with mock.patch.object(A, "OC_RECOVERY_STATE_PATH", oc_path):
+            ost = A._oc_state_load()
+        self.assertTrue(ost.get("active"))
+        self.assertEqual(ost.get("future_oc_key"), [1, 2])
+        A._oc_state_cache = {"loaded": False, "data": None}
+
     # ---------------- emergency reboot not deferred by quiet hours ----------------
     def test_19_net_heal_reboot_not_deferred(self):
         nst = {"last_reboot": 0}

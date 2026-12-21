@@ -4621,9 +4621,12 @@ def _net_heal_state_load():
         if candidates:
             candidates.sort(key=lambda c: c[0])
             disk = candidates[-1][2]
-            for k in st:
-                if k in disk:
-                    st[k] = disk[k]
+            # Adopt every persisted key (not only current defaults): a newer
+            # panel may write a fresh timer/guard key; restarting on an older
+            # default dict must not silently drop it (same class as the heal
+            # state bug fixed in 1.13.47).
+            for k in disk:
+                st[k] = disk[k]
         # Best-effort cleanup of the fixed-name tmp the pre-1.13.25 writer left
         # behind when its rename failed mid-flight.
         try:
@@ -5816,9 +5819,9 @@ def _oc_state_load():
             with open(OC_RECOVERY_STATE_PATH, 'r') as f:
                 disk = json.load(f)
             if isinstance(disk, dict):
-                for k in st:
-                    if k in disk:
-                        st[k] = disk[k]
+                # Adopt every persisted key (see heal-state loader 1.13.47).
+                for k in disk:
+                    st[k] = disk[k]
         except Exception:
             pass
         _oc_state_cache["data"] = st
